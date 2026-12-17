@@ -20,6 +20,35 @@ use crate::websocket_behavior::WebSocketBehavior;
 
 type RoutesData<const SSL: bool> = Vec<Pin<Box<Box<dyn Fn(HttpResponseStruct<SSL>, HttpRequest)>>>>;
 
+struct OwnedWsCallbacks {
+    ptr: *mut c_void,
+    drop_fn: unsafe fn(*mut c_void),
+}
+
+impl OwnedWsCallbacks {
+    fn new<T: 'static>(value: T) -> Self {
+        unsafe fn drop_erased<T>(ptr: *mut c_void) {
+            drop(Box::from_raw(ptr as *mut T));
+        }
+        Self {
+            ptr: Box::into_raw(Box::new(value)) as *mut c_void,
+            drop_fn: drop_erased::<T>,
+        }
+    }
+
+    fn as_ptr(&self) -> *mut c_void {
+        self.ptr
+    }
+}
+
+impl Drop for OwnedWsCallbacks {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { (self.drop_fn)(self.ptr) };
+        }
+    }
+}
+
 /// Thread-affine handle to a uWebSockets application.
 ///
 /// `Application` is `!Send` and `!Sync` and must remain on the event-loop thread
@@ -36,6 +65,7 @@ type RoutesData<const SSL: bool> = Vec<Pin<Box<Box<dyn Fn(HttpResponseStruct<SSL
 /// ```
 pub struct Application<const SSL: bool> {
     routes_data: RoutesData<SSL>,
+    ws_callbacks_data: Vec<OwnedWsCallbacks>,
     _socket_context_options: UsSocketContextOptionsCRepr,
     native: NativeApp,
 }
@@ -48,6 +78,7 @@ impl<const SSL: bool> Application<SSL> {
         unsafe {
             Self {
                 routes_data: Vec::new(),
+                ws_callbacks_data: Vec::new(),
                 _socket_context_options: socket_context_options,
                 native: NativeApp {
                     app_ptr: uws_create_app(SSL as i32, native_config),
@@ -56,17 +87,23 @@ impl<const SSL: bool> Application<SSL> {
         }
     }
 
-    pub fn ws(&mut self, pattern: &str, websocket_behavior: WebSocketBehavior<SSL>) -> &mut Self {
+    pub fn ws<T: 'static>(
+        &mut self,
+        pattern: &str,
+        websocket_behavior: WebSocketBehavior<SSL, T>,
+    ) -> &mut Self {
         let pattern_c = CString::new(pattern).expect("key_file_name contains 0 byte");
         let (behavior, user_callbacks) = websocket_behavior.into();
-        let user_callbacks = Box::into_raw(Box::new(user_callbacks));
+        let owned = OwnedWsCallbacks::new(user_callbacks);
+        let user_callbacks_ptr = owned.as_ptr();
+        self.ws_callbacks_data.push(owned);
         unsafe {
             uws_ws(
                 SSL as i32,
                 self.native.app_ptr,
                 pattern_c.as_ptr(),
                 behavior,
-                user_callbacks as *mut c_void,
+                user_callbacks_ptr,
             );
         }
         self
@@ -280,5 +317,30 @@ impl NativeApp {
 impl NativeApp {
     pub fn get_native(&self) -> *mut uws_app_t {
         self.app_ptr
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct DropCounter(Arc<AtomicUsize>);
+
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn owned_ws_callbacks_drops_stored_value_once() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let owned = OwnedWsCallbacks::new(DropCounter(Arc::clone(&drops)));
+        assert!(!owned.as_ptr().is_null());
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(owned);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
 }

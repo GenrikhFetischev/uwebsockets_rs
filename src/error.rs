@@ -18,6 +18,10 @@ pub enum UwsError {
     CallbackPanicked,
     /// A required HTTP header was missing from the request.
     MissingHeader(&'static str),
+    /// An unrecognized WebSocket `SendStatus` value was returned by uWebSockets.
+    UnknownSendStatus(u32),
+    /// An unrecognized WebSocket `Opcode` value was returned by uWebSockets.
+    UnknownOpcode(u32),
 }
 
 impl fmt::Display for UwsError {
@@ -34,6 +38,12 @@ impl fmt::Display for UwsError {
             }
             Self::CallbackPanicked => write!(f, "uWebSockets callback panicked"),
             Self::MissingHeader(name) => write!(f, "missing required HTTP header: {name}"),
+            Self::UnknownSendStatus(value) => {
+                write!(f, "unknown WebSocket send status from uWebSockets: {value}")
+            }
+            Self::UnknownOpcode(value) => {
+                write!(f, "unknown WebSocket opcode from uWebSockets: {value}")
+            }
         }
     }
 }
@@ -46,7 +56,9 @@ impl std::error::Error for UwsError {
             Self::NullPointer
             | Self::WrongThread
             | Self::CallbackPanicked
-            | Self::MissingHeader(_) => None,
+            | Self::MissingHeader(_)
+            | Self::UnknownSendStatus(_)
+            | Self::UnknownOpcode(_) => None,
         }
     }
 }

@@ -20,7 +20,7 @@ fn main() {
     let compressor: u32 = CompressOptions::SharedCompressor.into();
     let decompressor: u32 = CompressOptions::SharedDecompressor.into();
 
-    let websocket_behavior = WebSocketBehavior {
+    let websocket_behavior = WebSocketBehavior::<false, ()> {
         compression: compressor | decompressor,
         max_payload_length: 1024,
         idle_timeout: 111,
@@ -33,11 +33,11 @@ fn main() {
         open: Some(Box::new(|ws| {
             println!("WS is opened");
 
-            let data = ws.get_user_data::<String>();
+            let data = ws.user_data();
             println!("{data:#?}");
         })),
         message: Some(Box::new(|ws, message, opcode| {
-            let user_data = ws.get_user_data::<()>();
+            let user_data = ws.user_data();
             println!("User data: {user_data:#?}");
             println!("{message:#?}");
             if opcode == Opcode::Text {
@@ -45,7 +45,7 @@ fn main() {
                 println!("Message: {message}");
             }
 
-            ws.send_with_options(message, opcode, true, true);
+            let _ = ws.send_with_options(message, opcode, true, true);
         })),
         ping: Some(Box::new(|_, message| {
             println!("Got PING, message: {message:#?}");
@@ -80,11 +80,5 @@ fn upgrade_handler(res: HttpResponse, req: HttpRequest, context: UpgradeContext)
         .get_header("sec-websocket-extensions")
         .and_then(Result::ok);
 
-    res.upgrade(
-        ws_key_string,
-        ws_protocol,
-        ws_extensions,
-        context,
-        None::<&mut ()>,
-    );
+    res.upgrade(ws_key_string, ws_protocol, ws_extensions, context, None::<()>);
 }
