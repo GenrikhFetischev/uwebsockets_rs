@@ -16,6 +16,8 @@ pub enum UwsError {
     WrongThread,
     /// A Rust callback invoked across an `extern "C"` boundary panicked.
     CallbackPanicked,
+    /// A required HTTP header was missing from the request.
+    MissingHeader(&'static str),
 }
 
 impl fmt::Display for UwsError {
@@ -31,6 +33,7 @@ impl fmt::Display for UwsError {
                 )
             }
             Self::CallbackPanicked => write!(f, "uWebSockets callback panicked"),
+            Self::MissingHeader(name) => write!(f, "missing required HTTP header: {name}"),
         }
     }
 }
@@ -40,7 +43,10 @@ impl std::error::Error for UwsError {
         match self {
             Self::InvalidUtf8(err) => Some(err),
             Self::InteriorNul(err) => Some(err),
-            Self::NullPointer | Self::WrongThread | Self::CallbackPanicked => None,
+            Self::NullPointer
+            | Self::WrongThread
+            | Self::CallbackPanicked
+            | Self::MissingHeader(_) => None,
         }
     }
 }

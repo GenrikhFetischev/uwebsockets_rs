@@ -29,8 +29,8 @@ fn main() {
     };
 
     App::new(config)
-        .get("/get", |res: HttpResponse, mut req| {
-            println!("{}", req.get_full_url());
+        .get("/get", |res: HttpResponse, req| {
+            println!("{:?}", req.get_full_url());
             let headers = req.get_headers();
             println!("Headers");
             for header in headers {
@@ -51,8 +51,13 @@ fn main() {
 }
 
 fn body(mut res: HttpResponse, req: HttpRequest) {
+    let req_id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
+
     res.on_aborted(move || {
         println!("ABORTED");
+        PENDING_RESPONSES.with(|pending| {
+            pending.borrow_mut().remove(&req_id);
+        });
     });
 
     res.on_writable(|a| {
@@ -62,10 +67,10 @@ fn body(mut res: HttpResponse, req: HttpRequest) {
 
     let content_type = req
         .get_header("content-type")
+        .and_then(Result::ok)
         .unwrap_or("unknown")
         .to_string();
 
-    let res_to_move = res.clone();
     res.on_data(move |data, end| {
         let data_len = data.len();
 
@@ -77,8 +82,15 @@ fn body(mut res: HttpResponse, req: HttpRequest) {
         }
 
         if end {
-            res_to_move.end(Some("Got it".as_bytes()), true);
+            let pending_res = PENDING_RESPONSES.with(|pending| pending.borrow_mut().remove(&req_id));
+            if let Some(res) = pending_res {
+                res.end(Some("Got it".as_bytes()), true);
+            }
         }
+    });
+
+    PENDING_RESPONSES.with(|pending| {
+        pending.borrow_mut().insert(req_id, res);
     });
 }
 

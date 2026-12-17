@@ -470,7 +470,13 @@ unsafe extern "C" fn close_handler(
     let message = if message.is_null() {
         None
     } else {
-        Some(read_str_from_ptr(message, length))
+        match read_str_from_ptr(message, length) {
+            Ok(msg) => Some(msg),
+            Err(err) => {
+                log::warn!("[uwebsockets_rs] invalid UTF-8 in WebSocket close message: {err}");
+                None
+            }
+        }
     };
     if let Some(user_handler) = user_handler {
         user_handler(ws, code, message)
@@ -490,7 +496,13 @@ unsafe extern "C" fn close_handler_ssl(
     let message = if message.is_null() {
         None
     } else {
-        Some(read_str_from_ptr(message, length))
+        match read_str_from_ptr(message, length) {
+            Ok(msg) => Some(msg),
+            Err(err) => {
+                log::warn!("[uwebsockets_rs] invalid UTF-8 in WebSocket close message: {err}");
+                None
+            }
+        }
     };
     if let Some(user_handler) = user_handler {
         user_handler(ws, code, message)
@@ -508,14 +520,20 @@ unsafe extern "C" fn subscription_handler(
     let ws = WebSocketStruct::new(ws);
     let user_callbacks: &UserCallbacks<false> = &mut *(user_data as *mut UserCallbacks<false>);
     let user_handler = user_callbacks.subscription.as_ref();
-    let topic_name = read_str_from_ptr(topic_name, topic_name_length);
-    if let Some(user_handler) = user_handler {
-        user_handler(
-            ws,
-            topic_name,
-            new_number_of_subscriber,
-            old_number_of_subscriber,
-        )
+    match read_str_from_ptr(topic_name, topic_name_length) {
+        Ok(topic_name) => {
+            if let Some(user_handler) = user_handler {
+                user_handler(
+                    ws,
+                    topic_name,
+                    new_number_of_subscriber,
+                    old_number_of_subscriber,
+                )
+            }
+        }
+        Err(err) => {
+            log::warn!("[uwebsockets_rs] invalid UTF-8 in WebSocket subscription topic: {err}");
+        }
     }
 }
 
@@ -530,13 +548,19 @@ unsafe extern "C" fn subscription_handler_ssl(
     let ws = WebSocketStruct::new(ws);
     let user_callbacks: &UserCallbacks<true> = &mut *(user_data as *mut UserCallbacks<true>);
     let user_handler = user_callbacks.subscription.as_ref();
-    let topic_name = read_str_from_ptr(topic_name, topic_name_length);
-    if let Some(user_handler) = user_handler {
-        user_handler(
-            ws,
-            topic_name,
-            new_number_of_subscriber,
-            old_number_of_subscriber,
-        )
+    match read_str_from_ptr(topic_name, topic_name_length) {
+        Ok(topic_name) => {
+            if let Some(user_handler) = user_handler {
+                user_handler(
+                    ws,
+                    topic_name,
+                    new_number_of_subscriber,
+                    old_number_of_subscriber,
+                )
+            }
+        }
+        Err(err) => {
+            log::warn!("[uwebsockets_rs] invalid UTF-8 in WebSocket subscription topic: {err}");
+        }
     }
 }

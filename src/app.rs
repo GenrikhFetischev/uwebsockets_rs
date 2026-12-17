@@ -96,12 +96,11 @@ impl<const SSL: bool> Application<SSL> {
             let user_data = Pin::as_ref(handler).get_ref();
             let user_data_ptr: *const Box<dyn Fn(HttpResponseStruct<SSL>, HttpRequest)> = user_data;
 
-            let handler = if SSL { ssl_http_handler } else { http_handler };
             registrar(
                 SSL as i32,
                 self.native.app_ptr,
                 pattern_c.as_ptr(),
-                Some(handler),
+                Some(http_handler::<SSL>),
                 user_data_ptr as *mut c_void,
             )
         }
@@ -213,29 +212,25 @@ impl<const SSL: bool> Application<SSL> {
     }
 }
 
-unsafe extern "C" fn http_handler(
+unsafe extern "C" fn http_handler<const SSL: bool>(
     response: *mut uws_res_t,
     request: *mut uws_req_t,
     user_data: *mut std::os::raw::c_void,
 ) {
-    let req = HttpRequest::new(request);
-    let response = HttpResponseStruct::<false>::new(response);
-
-    let user_handler = user_data as *mut Box<dyn Fn(HttpResponseStruct<false>, HttpRequest)>;
-    let user_handler = user_handler.as_ref().unwrap();
-    user_handler(response, req);
-}
-
-unsafe extern "C" fn ssl_http_handler(
-    response: *mut uws_res_t,
-    request: *mut uws_req_t,
-    user_data: *mut std::os::raw::c_void,
-) {
-    let req = HttpRequest::new(request);
-    let response = HttpResponseStruct::<true>::new(response);
-    let user_handler = user_data as *mut Box<dyn Fn(HttpResponseStruct<true>, HttpRequest)>;
-    let user_handler = user_handler.as_ref().unwrap();
-    user_handler(response, req);
+    if user_data.is_null() {
+        return;
+    }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let req = HttpRequest::new(request);
+        let response = HttpResponseStruct::<SSL>::new(response);
+        let user_handler = user_data as *const Box<dyn Fn(HttpResponseStruct<SSL>, HttpRequest)>;
+        if let Some(user_handler) = user_handler.as_ref() {
+            user_handler(response, req);
+        }
+    }));
+    if result.is_err() {
+        log::error!("[uwebsockets_rs] panic caught in HTTP route handler");
+    }
 }
 
 unsafe extern "C" fn on_listen(

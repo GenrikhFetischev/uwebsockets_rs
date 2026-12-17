@@ -1,6 +1,7 @@
 use std::ffi::{c_char, c_int, c_void};
 use std::fmt::Debug;
-use std::ptr::{null, null_mut};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::ptr::null;
 
 use libuwebsockets_sys::{
     uws_websocket_t, uws_ws_close, uws_ws_cork, uws_ws_end, uws_ws_get_buffered_amount,
@@ -11,7 +12,8 @@ use libuwebsockets_sys::{
     uws_ws_unsubscribe,
 };
 
-use crate::utils::{read_buf_from_ptr, read_str_from_ptr};
+use crate::utils::{read_bytes_from_with_ssl, read_str_from_ptr, read_str_from_with_ssl};
+use crate::UwsError;
 
 pub type WebSocket = WebSocketStruct<false>;
 pub type WebSocketSSL = WebSocketStruct<true>;
@@ -34,7 +36,6 @@ pub type WebSocketSSL = WebSocketStruct<true>;
 pub struct WebSocketStruct<const SSL: bool> {
     native: *mut uws_websocket_t,
     pub(crate) cork_handler_ptr: Option<*mut dyn Fn()>,
-    pub(crate) topics: Option<Vec<&'static str>>,
 }
 
 impl<const SSL: bool> WebSocketStruct<SSL> {
@@ -42,7 +43,6 @@ impl<const SSL: bool> WebSocketStruct<SSL> {
         WebSocketStruct {
             native,
             cork_handler_ptr: None,
-            topics: None,
         }
     }
     pub fn close(&self) {
@@ -199,21 +199,19 @@ impl<const SSL: bool> WebSocketStruct<SSL> {
         unsafe { uws_ws_is_subscribed(SSL as c_int, self.native, topic_ptr, topic_len) }
     }
 
-    pub fn iterate_topics(&self) -> &Vec<&'static str> {
-        if self.topics.is_none() {
-            let mut buf = Vec::new();
-            let buf_ptr: *mut Vec<&str> = &mut buf;
-            unsafe {
-                uws_ws_iterate_topics(
-                    SSL as c_int,
-                    self.native,
-                    Some(topic_iterator),
-                    buf_ptr as *mut c_void,
-                );
-            }
+    pub fn iterate_topics(&self) -> Vec<Result<&str, UwsError>> {
+        let mut buf: Vec<Result<&str, UwsError>> = Vec::new();
+        let buf_ptr: *mut Vec<Result<&str, UwsError>> = &mut buf;
+        unsafe {
+            uws_ws_iterate_topics(
+                SSL as c_int,
+                self.native,
+                Some(topic_iterator),
+                buf_ptr as *mut c_void,
+            );
         }
 
-        self.topics.as_ref().unwrap()
+        buf
     }
 
     pub fn publish(&self, topic: &str, message: &[u8]) -> bool {
@@ -263,25 +261,23 @@ impl<const SSL: bool> WebSocketStruct<SSL> {
     }
 
     pub fn get_remote_address(&self) -> &[u8] {
-        let mut buf: *const c_char = null_mut();
-        let len = unsafe {
-            uws_ws_get_remote_address(SSL as c_int, self.native, &mut buf as *mut *const c_char)
-        };
-
-        unsafe { read_buf_from_ptr(buf, len) }
+        unsafe {
+            read_bytes_from_with_ssl::<SSL, _, uws_websocket_t>(
+                self,
+                self.native,
+                uws_ws_get_remote_address,
+            )
+        }
     }
 
-    pub fn get_remote_address_as_text(&self) -> &str {
-        let mut buf: *const c_char = null_mut();
-        let len = unsafe {
-            uws_ws_get_remote_address_as_text(
-                SSL as c_int,
+    pub fn get_remote_address_as_text(&self) -> Result<&str, UwsError> {
+        unsafe {
+            read_str_from_with_ssl::<SSL, _, uws_websocket_t>(
+                self,
                 self.native,
-                &mut buf as *mut *const c_char,
+                uws_ws_get_remote_address_as_text,
             )
-        };
-
-        unsafe { read_str_from_ptr(buf, len) }
+        }
     }
 
     pub fn get_user_data<T: Sized>(&self) -> Option<&T> {
@@ -375,8 +371,12 @@ unsafe extern "C" fn on_cork(user_data: *mut c_void) {
 }
 
 unsafe extern "C" fn topic_iterator(topic: *const c_char, length: usize, user_data: *mut c_void) {
-    let topic = read_str_from_ptr(topic, length);
-    let buf = user_data as *mut Vec<&str>;
-    let buf = buf.as_mut().unwrap();
-    buf.push(topic);
+    if user_data.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let topic = read_str_from_ptr(topic, length);
+        let buf = &mut *(user_data as *mut Vec<Result<&str, UwsError>>);
+        buf.push(topic);
+    }));
 }
