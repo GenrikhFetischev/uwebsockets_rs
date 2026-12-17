@@ -93,6 +93,29 @@ impl<const SSL: bool> HttpResponseStruct<SSL> {
         }
     }
 
+    fn mark_aborted_registered(&mut self) -> Option<*mut c_void> {
+        let mut cb = self.callbacks.borrow_mut();
+        if cb.terminated || cb.aborted_registered {
+            return None;
+        }
+        cb.aborted_registered = true;
+        drop(cb);
+        Some(Rc::into_raw(Rc::clone(&self.callbacks)) as *mut c_void)
+    }
+
+    fn ensure_aborted_registered(&mut self) {
+        if let Some(user_data) = self.mark_aborted_registered() {
+            unsafe {
+                uws_res_on_aborted(
+                    SSL as c_int,
+                    self.native,
+                    Some(on_abort_trampoline),
+                    user_data,
+                );
+            }
+        }
+    }
+
     fn finish_callbacks(&mut self) {
         let (on_aborted, on_data, on_writable, reclaim_abort_rc) = {
             let mut cb = self.callbacks.borrow_mut();
@@ -114,9 +137,9 @@ impl<const SSL: bool> HttpResponseStruct<SSL> {
         drop(on_writable);
 
         if reclaim_abort_rc {
-            // SAFETY: `aborted_registered` was true, meaning `on_aborted`
-            // transferred one strong count to uWS via `Rc::into_raw` and
-            // `on_abort_trampoline` has not reclaimed it.
+            // SAFETY: `aborted_registered` was true, meaning
+            // `ensure_aborted_registered` transferred one strong count to uWS
+            // via `Rc::into_raw` and `on_abort_trampoline` has not reclaimed it.
             unsafe {
                 let _ = Rc::from_raw(Rc::as_ptr(&self.callbacks));
             }
@@ -177,80 +200,63 @@ impl<const SSL: bool> HttpResponseStruct<SSL> {
     }
 
     pub fn on_data(&mut self, handler: impl FnMut(&[u8], bool) + 'static) {
-        let (prev, should_register) = {
+        let prev = {
             let mut cb = self.callbacks.borrow_mut();
             if cb.terminated {
                 return;
             }
-            let prev = cb.on_data.replace(Box::new(handler));
-            (prev, true)
+            cb.on_data.replace(Box::new(handler))
         };
         drop(prev);
 
-        if should_register {
-            let user_data = Rc::as_ptr(&self.callbacks) as *mut c_void;
-            unsafe {
-                uws_res_on_data(
-                    SSL as c_int,
-                    self.native,
-                    Some(on_data_trampoline),
-                    user_data,
-                );
-            }
+        self.ensure_aborted_registered();
+
+        let user_data = Rc::as_ptr(&self.callbacks) as *mut c_void;
+        unsafe {
+            uws_res_on_data(
+                SSL as c_int,
+                self.native,
+                Some(on_data_trampoline),
+                user_data,
+            );
         }
     }
 
     pub fn on_writable(&mut self, handler: impl FnMut(u64) -> bool + 'static) {
-        let (prev, should_register) = {
+        let prev = {
             let mut cb = self.callbacks.borrow_mut();
             if cb.terminated {
                 return;
             }
-            let prev = cb.on_writable.replace(Box::new(handler));
-            (prev, true)
+            cb.on_writable.replace(Box::new(handler))
         };
         drop(prev);
 
-        if should_register {
-            let user_data = Rc::as_ptr(&self.callbacks) as *mut c_void;
-            unsafe {
-                uws_res_on_writable(
-                    SSL as c_int,
-                    self.native,
-                    Some(on_writable_trampoline),
-                    user_data,
-                );
-            }
+        self.ensure_aborted_registered();
+
+        let user_data = Rc::as_ptr(&self.callbacks) as *mut c_void;
+        unsafe {
+            uws_res_on_writable(
+                SSL as c_int,
+                self.native,
+                Some(on_writable_trampoline),
+                user_data,
+            );
         }
     }
 
     pub fn on_aborted(&mut self, handler: impl FnOnce() + 'static) -> &mut Self {
-        let (prev, need_register) = {
+        let prev = {
             let mut cb = self.callbacks.borrow_mut();
             if cb.terminated {
-                (None, false)
-            } else {
-                let prev = cb.on_aborted.replace(Box::new(handler));
-                let need_register = !cb.aborted_registered;
-                if need_register {
-                    cb.aborted_registered = true;
-                }
-                (prev, need_register)
+                drop(cb);
+                return self;
             }
+            cb.on_aborted.replace(Box::new(handler))
         };
         drop(prev);
 
-        if need_register {
-            let user_data = Rc::into_raw(Rc::clone(&self.callbacks)) as *mut c_void;
-            unsafe {
-                uws_res_on_aborted(
-                    SSL as c_int,
-                    self.native,
-                    Some(on_abort_trampoline),
-                    user_data,
-                );
-            }
-        }
+        self.ensure_aborted_registered();
 
         self
     }
@@ -445,28 +451,34 @@ struct CorkContext<'a, const SSL: bool, F> {
 }
 
 unsafe extern "C" fn on_abort_trampoline(_res: *mut uws_res_t, user_data: *mut c_void) {
-    if user_data.is_null() {
-        return;
-    }
-    let callbacks = Rc::from_raw(user_data as *const RefCell<ResponseCallbacks>);
-    let (on_aborted, on_data, on_writable) = {
-        let mut cb = callbacks.borrow_mut();
-        cb.aborted_registered = false;
-        cb.terminated = true;
-        (
-            cb.on_aborted.take(),
-            cb.on_data.take(),
-            cb.on_writable.take(),
-        )
-    };
-
-    if let Some(handler) = on_aborted {
-        if std::panic::catch_unwind(AssertUnwindSafe(handler)).is_err() {
-            log::error!("[uwebsockets_rs] panic caught in HTTP on_aborted callback");
+    if std::panic::catch_unwind(AssertUnwindSafe(|| {
+        if user_data.is_null() {
+            return;
         }
+        let callbacks = Rc::from_raw(user_data as *const RefCell<ResponseCallbacks>);
+        let (on_aborted, on_data, on_writable) = {
+            let mut cb = callbacks.borrow_mut();
+            cb.aborted_registered = false;
+            cb.terminated = true;
+            (
+                cb.on_aborted.take(),
+                cb.on_data.take(),
+                cb.on_writable.take(),
+            )
+        };
+
+        if let Some(handler) = on_aborted {
+            if std::panic::catch_unwind(AssertUnwindSafe(handler)).is_err() {
+                log::error!("[uwebsockets_rs] panic caught in HTTP on_aborted callback");
+            }
+        }
+        drop(on_data);
+        drop(on_writable);
+    }))
+    .is_err()
+    {
+        log::error!("[uwebsockets_rs] panic caught in HTTP on_aborted trampoline");
     }
-    drop(on_data);
-    drop(on_writable);
 }
 
 unsafe extern "C" fn on_data_trampoline(
@@ -476,38 +488,44 @@ unsafe extern "C" fn on_data_trampoline(
     is_end: bool,
     user_data: *mut c_void,
 ) {
-    if user_data.is_null() {
-        return;
-    }
-    let ptr = user_data as *const RefCell<ResponseCallbacks>;
-    Rc::increment_strong_count(ptr);
-    let callbacks = Rc::from_raw(ptr);
-
-    let handler = {
-        let mut cb = callbacks.borrow_mut();
-        if cb.terminated {
+    if std::panic::catch_unwind(AssertUnwindSafe(|| {
+        if user_data.is_null() {
             return;
         }
-        cb.on_data.take()
-    };
+        let ptr = user_data as *const RefCell<ResponseCallbacks>;
+        Rc::increment_strong_count(ptr);
+        let callbacks = Rc::from_raw(ptr);
 
-    if let Some(mut f) = handler {
-        let buf = read_buf_from_ptr(chunk, chunk_length);
-        let panicked = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            f(buf, is_end);
-        }))
-        .is_err();
-
-        if panicked {
-            log::error!("[uwebsockets_rs] panic caught in HTTP on_data callback");
-        }
-
-        if !is_end && !panicked {
+        let handler = {
             let mut cb = callbacks.borrow_mut();
-            if !cb.terminated && cb.on_data.is_none() {
-                cb.on_data = Some(f);
+            if cb.terminated {
+                return;
+            }
+            cb.on_data.take()
+        };
+
+        if let Some(mut f) = handler {
+            let buf = read_buf_from_ptr(chunk, chunk_length);
+            let panicked = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                f(buf, is_end);
+            }))
+            .is_err();
+
+            if panicked {
+                log::error!("[uwebsockets_rs] panic caught in HTTP on_data callback");
+            }
+
+            if !is_end && !panicked {
+                let mut cb = callbacks.borrow_mut();
+                if !cb.terminated && cb.on_data.is_none() {
+                    cb.on_data = Some(f);
+                }
             }
         }
+    }))
+    .is_err()
+    {
+        log::error!("[uwebsockets_rs] panic caught in HTTP on_data trampoline");
     }
 }
 
@@ -516,38 +534,44 @@ unsafe extern "C" fn on_writable_trampoline(
     offset: u64,
     user_data: *mut c_void,
 ) -> bool {
-    if user_data.is_null() {
-        return false;
-    }
-    let ptr = user_data as *const RefCell<ResponseCallbacks>;
-    Rc::increment_strong_count(ptr);
-    let callbacks = Rc::from_raw(ptr);
-
-    let handler = {
-        let mut cb = callbacks.borrow_mut();
-        if cb.terminated {
+    std::panic::catch_unwind(AssertUnwindSafe(|| {
+        if user_data.is_null() {
             return false;
         }
-        cb.on_writable.take()
-    };
+        let ptr = user_data as *const RefCell<ResponseCallbacks>;
+        Rc::increment_strong_count(ptr);
+        let callbacks = Rc::from_raw(ptr);
 
-    let Some(mut f) = handler else {
-        return false;
-    };
-
-    match std::panic::catch_unwind(AssertUnwindSafe(|| f(offset))) {
-        Ok(keep_going) => {
+        let handler = {
             let mut cb = callbacks.borrow_mut();
-            if !cb.terminated && cb.on_writable.is_none() {
-                cb.on_writable = Some(f);
+            if cb.terminated {
+                return false;
             }
-            keep_going
+            cb.on_writable.take()
+        };
+
+        let Some(mut f) = handler else {
+            return false;
+        };
+
+        match std::panic::catch_unwind(AssertUnwindSafe(|| f(offset))) {
+            Ok(keep_going) => {
+                let mut cb = callbacks.borrow_mut();
+                if !cb.terminated && cb.on_writable.is_none() {
+                    cb.on_writable = Some(f);
+                }
+                keep_going
+            }
+            Err(_) => {
+                log::error!("[uwebsockets_rs] panic caught in HTTP on_writable callback");
+                false
+            }
         }
-        Err(_) => {
-            log::error!("[uwebsockets_rs] panic caught in HTTP on_writable callback");
-            false
-        }
-    }
+    }))
+    .unwrap_or_else(|_| {
+        log::error!("[uwebsockets_rs] panic caught in HTTP on_writable trampoline");
+        false
+    })
 }
 
 unsafe extern "C" fn on_cork_trampoline<const SSL: bool, F>(
@@ -556,14 +580,18 @@ unsafe extern "C" fn on_cork_trampoline<const SSL: bool, F>(
 ) where
     F: FnOnce(&mut HttpResponseStruct<SSL>),
 {
-    if user_data.is_null() {
-        return;
-    }
-    let ctx = &mut *(user_data as *mut CorkContext<'_, SSL, F>);
-    if let Some(f) = ctx.f.take() {
-        if std::panic::catch_unwind(AssertUnwindSafe(|| f(ctx.res))).is_err() {
-            log::error!("[uwebsockets_rs] panic caught in HTTP cork callback");
+    if std::panic::catch_unwind(AssertUnwindSafe(|| {
+        if user_data.is_null() {
+            return;
         }
+        let ctx = &mut *(user_data as *mut CorkContext<'_, SSL, F>);
+        if let Some(f) = ctx.f.take() {
+            f(ctx.res);
+        }
+    }))
+    .is_err()
+    {
+        log::error!("[uwebsockets_rs] panic caught in HTTP cork callback");
     }
 }
 
@@ -824,5 +852,68 @@ mod tests {
         assert!(!ok);
         assert_eq!(panic_drops.load(Ordering::SeqCst), 1);
         assert!(res.callbacks.borrow().on_writable.is_none());
+    }
+
+    #[test]
+    fn on_data_without_on_aborted_keeps_callbacks_alive_until_abort_trampoline() {
+        let received = Rc::new(RefCell::new(Vec::<(Vec<u8>, bool)>::new()));
+        let data_drops = Arc::new(AtomicUsize::new(0));
+
+        let mut res = HttpResponseStruct::<false>::new(null_mut());
+        let weak = Rc::downgrade(&res.callbacks);
+
+        {
+            let received = Rc::clone(&received);
+            let d = DropCounter(Arc::clone(&data_drops));
+            res.callbacks.borrow_mut().on_data = Some(Box::new(move |chunk: &[u8], is_end: bool| {
+                let _ = &d;
+                received.borrow_mut().push((chunk.to_vec(), is_end));
+            }));
+        }
+
+        // Mirrors `on_data` calling `ensure_aborted_registered` without any
+        // user `on_aborted` callback registered.
+        let abort_ptr = res
+            .mark_aborted_registered()
+            .expect("first registration must transfer one Rc count to uWS");
+        assert!(
+            res.mark_aborted_registered().is_none(),
+            "subsequent registrations must not transfer another Rc count"
+        );
+        assert_eq!(Rc::strong_count(&res.callbacks), 2);
+        assert!(res.callbacks.borrow().on_aborted.is_none());
+
+        let data_ptr = Rc::as_ptr(&res.callbacks) as *mut c_void;
+
+        // Caller drops HttpResponseStruct without calling on_aborted or ending.
+        drop(res);
+
+        // ResponseCallbacks must stay alive via uWS's abort Rc count.
+        assert_eq!(weak.strong_count(), 1);
+        assert_eq!(data_drops.load(Ordering::SeqCst), 0);
+
+        // uWS delivers a body chunk after HttpResponseStruct was dropped.
+        let chunk = b"after-drop";
+        unsafe {
+            on_data_trampoline(
+                null_mut(),
+                chunk.as_ptr() as *const c_char,
+                chunk.len(),
+                false,
+                data_ptr,
+            );
+        }
+        assert_eq!(*received.borrow(), vec![(b"after-drop".to_vec(), false)]);
+        assert_eq!(weak.strong_count(), 1);
+        assert_eq!(data_drops.load(Ordering::SeqCst), 0);
+
+        // uWS fires on_abort_trampoline, reclaiming the single Rc count and
+        // dropping the on_data closure cleanly with zero leaks / double-frees.
+        unsafe {
+            on_abort_trampoline(null_mut(), abort_ptr);
+        }
+        assert_eq!(data_drops.load(Ordering::SeqCst), 1);
+        assert_eq!(weak.strong_count(), 0);
+        assert!(weak.upgrade().is_none());
     }
 }
