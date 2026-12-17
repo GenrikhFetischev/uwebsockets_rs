@@ -20,6 +20,20 @@ use crate::websocket_behavior::WebSocketBehavior;
 
 type RoutesData<const SSL: bool> = Vec<Pin<Box<Box<dyn Fn(HttpResponseStruct<SSL>, HttpRequest)>>>>;
 
+/// Thread-affine handle to a uWebSockets application.
+///
+/// `Application` is `!Send` and `!Sync` and must remain on the event-loop thread
+/// that created it.
+///
+/// ```compile_fail,E0277
+/// fn assert_send<T: Send>() {}
+/// assert_send::<uwebsockets_rs::app::Application<false>>();
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn assert_sync<T: Sync>() {}
+/// assert_sync::<uwebsockets_rs::app::Application<false>>();
+/// ```
 pub struct Application<const SSL: bool> {
     routes_data: RoutesData<SSL>,
     _socket_context_options: UsSocketContextOptionsCRepr,
@@ -162,7 +176,12 @@ impl<const SSL: bool> Application<SSL> {
     }
 
     pub fn close(&self) {
-        unsafe { uws_app_close(SSL as i32, self.native.app_ptr) }
+        self.native.close::<SSL>();
+    }
+
+    /// Returns a lightweight, thread-affine [`NativeApp`] handle for this application.
+    pub fn get_native_app(&self) -> NativeApp {
+        self.native
     }
 
     pub fn listen(
@@ -233,23 +252,38 @@ unsafe extern "C" fn on_listen(
 pub type SSLApp = Application<true>;
 pub type App = Application<false>;
 
+/// Lightweight, thread-affine handle to the underlying uWebSockets application.
+///
+/// `NativeApp` is `!Send` and `!Sync` and must only be used on the owning
+/// event-loop thread (for example, inside a callback scheduled via
+/// [`crate::uws_loop::UwsLoop::defer`]).
+///
+/// ```compile_fail,E0277
+/// fn assert_send<T: Send>() {}
+/// assert_send::<uwebsockets_rs::app::NativeApp>();
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn assert_sync<T: Sync>() {}
+/// assert_sync::<uwebsockets_rs::app::NativeApp>();
+/// ```
 #[derive(Clone, Copy, Debug)]
 pub struct NativeApp {
     pub(crate) app_ptr: *mut uws_app_t,
 }
-unsafe impl Send for NativeApp {}
-unsafe impl Sync for NativeApp {}
+
+impl NativeApp {
+    /// Closes the underlying uWebSockets application.
+    ///
+    /// Must be called on the event-loop thread that owns this application.
+    pub fn close<const SSL: bool>(&self) {
+        unsafe { uws_app_close(SSL as i32, self.app_ptr) }
+    }
+}
 
 #[cfg(feature = "native-access")]
 impl NativeApp {
     pub fn get_native(&self) -> *mut uws_app_t {
         self.app_ptr
-    }
-}
-
-#[cfg(feature = "native-access")]
-impl<const SSL: bool> Application<SSL> {
-    pub fn get_native_app(&self) -> NativeApp {
-        self.native
     }
 }

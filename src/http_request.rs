@@ -7,13 +7,24 @@ use libuwebsockets_sys::{
 use std::ffi::{c_char, c_void};
 use std::ptr::null_mut;
 
+/// Thread-affine handle to an incoming HTTP request.
+///
+/// `HttpRequest` is `!Send` and `!Sync` and is only valid on the event-loop
+/// thread during the synchronous request callback.
+///
+/// ```compile_fail,E0277
+/// fn assert_send<T: Send>() {}
+/// assert_send::<uwebsockets_rs::http_request::HttpRequest>();
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn assert_sync<T: Sync>() {}
+/// assert_sync::<uwebsockets_rs::http_request::HttpRequest>();
+/// ```
 pub struct HttpRequest {
     pub(crate) native: *mut uws_req_t,
     pub(crate) headers: Option<Vec<(&'static str, &'static str)>>,
 }
-
-unsafe impl Sync for HttpRequest {}
-unsafe impl Send for HttpRequest {}
 
 impl HttpRequest {
     pub fn new(native: *mut uws_req_t) -> Self {

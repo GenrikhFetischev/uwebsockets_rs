@@ -175,4 +175,10 @@ mod tests {
             .expect("worker thread should not panic");
         assert!(!is_on_loop_from_other);
     }
+
+    #[test]
+    fn uws_loop_is_send_sync_clone() {
+        fn assert_send_sync_clone<T: Send + Sync + Clone>() {}
+        assert_send_sync_clone::<UwsLoop>();
+    }
 }

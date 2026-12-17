@@ -20,6 +20,20 @@ pub(crate) type OnWritableHandler = Box<dyn Fn(u64) -> bool>;
 pub type HttpResponse = HttpResponseStruct<false>;
 pub type HttpResponseSSL = HttpResponseStruct<true>;
 
+/// Thread-affine handle to an HTTP response.
+///
+/// `HttpResponseStruct` is `!Send` and `!Sync` and must only be accessed on
+/// the owning event-loop thread.
+///
+/// ```compile_fail,E0277
+/// fn assert_send<T: Send>() {}
+/// assert_send::<uwebsockets_rs::http_response::HttpResponseStruct<false>>();
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn assert_sync<T: Sync>() {}
+/// assert_sync::<uwebsockets_rs::http_response::HttpResponseStruct<false>>();
+/// ```
 #[derive(Clone)]
 pub struct HttpResponseStruct<const SSL: bool> {
     pub(crate) on_abort_ptr: Option<*mut Box<dyn Fn()>>,
@@ -28,9 +42,6 @@ pub struct HttpResponseStruct<const SSL: bool> {
     pub(crate) on_cork_ptr: Option<*mut dyn FnOnce()>,
     pub(crate) native: *mut uws_res_t,
 }
-
-unsafe impl<const SSL: bool> Sync for HttpResponseStruct<SSL> {}
-unsafe impl<const SSL: bool> Send for HttpResponseStruct<SSL> {}
 
 impl<const SSL: bool> HttpResponseStruct<SSL> {
     pub fn new(native: *mut uws_res_t) -> Self {

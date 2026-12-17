@@ -16,14 +16,26 @@ use crate::utils::{read_buf_from_ptr, read_str_from_ptr};
 pub type WebSocket = WebSocketStruct<false>;
 pub type WebSocketSSL = WebSocketStruct<true>;
 
+/// Thread-affine handle to a WebSocket connection.
+///
+/// `WebSocketStruct` is `!Send` and `!Sync` and must only be accessed on the
+/// owning event-loop thread.
+///
+/// ```compile_fail,E0277
+/// fn assert_send<T: Send>() {}
+/// assert_send::<uwebsockets_rs::websocket::WebSocketStruct<false>>();
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn assert_sync<T: Sync>() {}
+/// assert_sync::<uwebsockets_rs::websocket::WebSocketStruct<false>>();
+/// ```
 #[derive(Clone)]
 pub struct WebSocketStruct<const SSL: bool> {
     native: *mut uws_websocket_t,
     pub(crate) cork_handler_ptr: Option<*mut dyn Fn()>,
     pub(crate) topics: Option<Vec<&'static str>>,
 }
-unsafe impl<const SSL: bool> Send for WebSocketStruct<SSL> {}
-unsafe impl<const SSL: bool> Sync for WebSocketStruct<SSL> {}
 
 impl<const SSL: bool> WebSocketStruct<SSL> {
     pub fn new(native: *mut uws_websocket_t) -> Self {

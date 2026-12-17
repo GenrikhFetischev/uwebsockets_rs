@@ -255,11 +255,23 @@ impl<const SSL: bool> From<WebSocketBehavior<SSL>> for (uws_socket_behavior_t, U
     }
 }
 
+/// Thread-affine handle to a WebSocket upgrade socket context.
+///
+/// `UpgradeContext` is `!Send` and `!Sync` and must only be used on the
+/// owning event-loop thread during an upgrade callback.
+///
+/// ```compile_fail,E0277
+/// fn assert_send<T: Send>() {}
+/// assert_send::<uwebsockets_rs::websocket_behavior::UpgradeContext>();
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn assert_sync<T: Sync>() {}
+/// assert_sync::<uwebsockets_rs::websocket_behavior::UpgradeContext>();
+/// ```
 pub struct UpgradeContext {
     pub(crate) context: *mut uws_socket_context_t,
 }
-unsafe impl Send for UpgradeContext {}
-unsafe impl Sync for UpgradeContext {}
 
 #[cfg(feature = "native-access")]
 impl UpgradeContext {

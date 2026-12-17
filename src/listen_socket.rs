@@ -1,11 +1,23 @@
 use libuwebsockets_sys::{us_listen_socket_close, us_listen_socket_t};
 
+/// Thread-affine handle to a uWebSockets listen socket.
+///
+/// `ListenSocket` is `!Send` and `!Sync` and must only be used on the owning
+/// event-loop thread.
+///
+/// ```compile_fail,E0277
+/// fn assert_send<T: Send>() {}
+/// assert_send::<uwebsockets_rs::listen_socket::ListenSocket>();
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn assert_sync<T: Sync>() {}
+/// assert_sync::<uwebsockets_rs::listen_socket::ListenSocket>();
+/// ```
 #[derive(Clone, Copy, Debug)]
 pub struct ListenSocket {
     pub(crate) listen_socket_ptr: *mut us_listen_socket_t,
 }
-unsafe impl Send for ListenSocket {}
-unsafe impl Sync for ListenSocket {}
 
 #[cfg(feature = "native-access")]
 impl ListenSocket {
