@@ -26,7 +26,11 @@ fn main() {
         reset_idle_timeout_on_send: true,
         send_pings_automatically: true,
         max_lifetime: 111,
-        upgrade: Some(Box::new(HttpResponseStruct::<false>::default_upgrade)),
+        upgrade: Some(Box::new(|res, req, ctx| {
+            if let Err(err) = HttpResponseStruct::<false>::default_upgrade(res, req, ctx) {
+                eprintln!("WebSocket upgrade failed: {err}");
+            }
+        })),
         open: None,
         message: Some(Box::new(|ws, message, opcode| {
             ws.send_with_options(message, opcode, false, true);
