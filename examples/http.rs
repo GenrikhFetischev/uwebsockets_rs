@@ -29,8 +29,8 @@ fn main() {
     };
 
     App::new(config)
-        .get("/get", |res: HttpResponse, mut req| {
-            println!("{}", req.get_full_url());
+        .get("/get", |res: HttpResponse, req| {
+            println!("{:?}", req.get_full_url());
             let headers = req.get_headers();
             println!("Headers");
             for header in headers {
@@ -62,6 +62,7 @@ fn body(mut res: HttpResponse, req: HttpRequest) {
 
     let content_type = req
         .get_header("content-type")
+        .and_then(Result::ok)
         .unwrap_or("unknown")
         .to_string();
 

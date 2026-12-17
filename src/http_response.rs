@@ -11,8 +11,9 @@ use libuwebsockets_sys::{
 };
 
 use crate::http_request::HttpRequest;
-use crate::utils::{read_buf_from_ptr, read_str_from_with_ssl};
+use crate::utils::{read_buf_from_ptr, read_bytes_from_with_ssl, read_str_from_with_ssl};
 use crate::websocket_behavior::UpgradeContext;
+use crate::UwsError;
 
 pub(crate) type OnDataHandler = Box<dyn Fn(&[u8], bool)>;
 pub(crate) type OnWritableHandler = Box<dyn Fn(u64) -> bool>;
@@ -66,9 +67,12 @@ impl<const SSL: bool> HttpResponseStruct<SSL> {
     pub fn default_upgrade(res: HttpResponse, req: HttpRequest, context: UpgradeContext) {
         let ws_key_string = req
             .get_header("sec-websocket-key")
-            .expect("There is no sec-websocket-key in req headers");
-        let ws_protocol = req.get_header("sec-websocket-protocol");
-        let ws_extensions = req.get_header("sec-websocket-extensions");
+            .expect("There is no sec-websocket-key in req headers")
+            .expect("sec-websocket-key header is not valid UTF-8");
+        let ws_protocol = req.get_header("sec-websocket-protocol").and_then(Result::ok);
+        let ws_extensions = req
+            .get_header("sec-websocket-extensions")
+            .and_then(Result::ok);
 
         res.upgrade(
             ws_key_string,
@@ -276,13 +280,20 @@ impl<const SSL: bool> HttpResponseStruct<SSL> {
         unsafe { uws_res_has_responded(SSL as c_int, self.native) }
     }
 
-    pub fn get_remote_address(&self) -> &str {
-        unsafe { read_str_from_with_ssl::<SSL, uws_res_t>(self.native, uws_res_get_remote_address) }
+    pub fn get_remote_address(&self) -> &[u8] {
+        unsafe {
+            read_bytes_from_with_ssl::<SSL, _, uws_res_t>(
+                self,
+                self.native,
+                uws_res_get_remote_address,
+            )
+        }
     }
 
-    pub fn get_remote_address_as_text(&self) -> &str {
+    pub fn get_remote_address_as_text(&self) -> Result<&str, UwsError> {
         unsafe {
-            read_str_from_with_ssl::<SSL, uws_res_t>(
+            read_str_from_with_ssl::<SSL, _, uws_res_t>(
+                self,
                 self.native,
                 uws_res_get_remote_address_as_text,
             )

@@ -73,9 +73,12 @@ fn main() {
 fn upgrade_handler(res: HttpResponse, req: HttpRequest, context: UpgradeContext) {
     let ws_key_string = req
         .get_header("sec-websocket-key")
-        .expect("There is no sec-websocket-key in req headers");
-    let ws_protocol = req.get_header("sec-websocket-protocol");
-    let ws_extensions = req.get_header("sec-websocket-extensions");
+        .expect("There is no sec-websocket-key in req headers")
+        .expect("sec-websocket-key header is not valid UTF-8");
+    let ws_protocol = req.get_header("sec-websocket-protocol").and_then(Result::ok);
+    let ws_extensions = req
+        .get_header("sec-websocket-extensions")
+        .and_then(Result::ok);
 
     res.upgrade(
         ws_key_string,
