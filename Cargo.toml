@@ -20,6 +20,7 @@ native-access = []
 
 [dependencies]
 libuwebsockets-sys = { version = "0.0.10", features = ["uws_vendored"] }
+log = "0.4"
 
 
 

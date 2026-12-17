@@ -1,0 +1,58 @@
+use std::ffi::NulError;
+use std::fmt;
+use std::str::Utf8Error;
+
+/// Typed errors returned by `uwebsockets_rs`.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum UwsError {
+    /// A null pointer was returned by or passed to the underlying C API.
+    NullPointer,
+    /// A string slice from the C API was not valid UTF-8.
+    InvalidUtf8(Utf8Error),
+    /// A Rust string passed to the C API contained an interior NUL byte.
+    InteriorNul(NulError),
+    /// A thread-affine uWebSockets operation was called from a non-loop thread.
+    WrongThread,
+    /// A Rust callback invoked across an `extern "C"` boundary panicked.
+    CallbackPanicked,
+}
+
+impl fmt::Display for UwsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NullPointer => write!(f, "unexpected null pointer from uWebSockets"),
+            Self::InvalidUtf8(err) => write!(f, "invalid UTF-8 from uWebSockets: {err}"),
+            Self::InteriorNul(err) => write!(f, "string contains interior NUL byte: {err}"),
+            Self::WrongThread => {
+                write!(
+                    f,
+                    "uWebSockets operation called outside the event loop thread"
+                )
+            }
+            Self::CallbackPanicked => write!(f, "uWebSockets callback panicked"),
+        }
+    }
+}
+
+impl std::error::Error for UwsError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidUtf8(err) => Some(err),
+            Self::InteriorNul(err) => Some(err),
+            Self::NullPointer | Self::WrongThread | Self::CallbackPanicked => None,
+        }
+    }
+}
+
+impl From<Utf8Error> for UwsError {
+    fn from(err: Utf8Error) -> Self {
+        Self::InvalidUtf8(err)
+    }
+}
+
+impl From<NulError> for UwsError {
+    fn from(err: NulError) -> Self {
+        Self::InteriorNul(err)
+    }
+}

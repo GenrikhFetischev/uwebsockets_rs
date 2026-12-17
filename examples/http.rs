@@ -1,5 +1,6 @@
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -8,6 +9,13 @@ use uwebsockets_rs::http_request::HttpRequest;
 use uwebsockets_rs::http_response::HttpResponse;
 use uwebsockets_rs::listen_socket::ListenSocket;
 use uwebsockets_rs::us_socket_context_options::UsSocketContextOptions;
+use uwebsockets_rs::uws_loop::get_loop;
+
+thread_local! {
+    static PENDING_RESPONSES: RefCell<HashMap<u64, HttpResponse>> = RefCell::new(HashMap::new());
+}
+
+static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
 
 fn main() {
     let config = UsSocketContextOptions {
@@ -75,19 +83,29 @@ fn body(mut res: HttpResponse, req: HttpRequest) {
 }
 
 fn async_http_handler(mut res: HttpResponse, _: HttpRequest) {
-    let aborted = Arc::new(AtomicBool::new(false));
-    let aborted_to_move = aborted.clone();
+    let req_id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
+    let uws_loop = get_loop();
 
-    res.on_aborted(move || aborted_to_move.store(true, Ordering::Relaxed));
+    res.on_aborted(move || {
+        PENDING_RESPONSES.with(|pending| {
+            pending.borrow_mut().remove(&req_id);
+        });
+    });
+
+    PENDING_RESPONSES.with(|pending| {
+        pending.borrow_mut().insert(req_id, res);
+    });
 
     thread::spawn(move || {
         thread::sleep(Duration::from_secs(1));
-        let is_aborted = aborted.load(Ordering::Relaxed);
-        if !is_aborted {
-            println!("Answering");
-            res.end(Some("result".as_bytes()), true);
-        } else {
-            println!("Request is aborted, will not answer");
-        }
+        uws_loop.defer(move || {
+            let pending_res = PENDING_RESPONSES.with(|pending| pending.borrow_mut().remove(&req_id));
+            if let Some(res) = pending_res {
+                println!("Answering");
+                res.end(Some("result".as_bytes()), true);
+            } else {
+                println!("Request is aborted, will not answer");
+            }
+        });
     });
 }
