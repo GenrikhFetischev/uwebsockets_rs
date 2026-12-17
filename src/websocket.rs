@@ -272,7 +272,13 @@ impl<const SSL: bool> WebSocketStruct<SSL> {
         unsafe { read_str_from_ptr(buf, len) }
     }
 
-    pub fn get_user_data<T: Sized>(&self) -> Option<&mut T> {
+    pub fn get_user_data<T: Sized>(&self) -> Option<&T> {
+        let user_data_ptr = unsafe { uws_ws_get_user_data(SSL as c_int, self.native) };
+        let user_data_ptr = user_data_ptr as *const T;
+        unsafe { user_data_ptr.as_ref() }
+    }
+
+    pub fn get_user_data_mut<T: Sized>(&mut self) -> Option<&mut T> {
         let user_data_ptr = unsafe { uws_ws_get_user_data(SSL as c_int, self.native) };
         let user_data_ptr = user_data_ptr as *mut T;
         unsafe { user_data_ptr.as_mut() }
