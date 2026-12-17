@@ -76,7 +76,7 @@ pub(crate) struct ResponseCallbacks {
 /// use uwebsockets_rs::http_response::HttpResponse;
 /// use uwebsockets_rs::websocket_behavior::UpgradeContext;
 /// fn use_after_upgrade(res: HttpResponse, ctx: UpgradeContext) {
-///     res.upgrade("key", None, None, ctx, None::<&mut ()>);
+///     res.upgrade("key", None, None, ctx, None::<()>);
 ///     let _ = res.has_responded();
 /// }
 /// ```
@@ -170,7 +170,7 @@ impl<const SSL: bool> HttpResponseStruct<SSL> {
             .get_header("sec-websocket-extensions")
             .and_then(Result::ok);
 
-        res.upgrade(ws_key, ws_protocol, ws_extensions, context, None::<&mut ()>);
+        res.upgrade(ws_key, ws_protocol, ws_extensions, context, None::<()>);
         Ok(())
     }
 }
@@ -407,18 +407,24 @@ impl<const SSL: bool> HttpResponseStruct<SSL> {
         }
     }
 
-    pub fn upgrade<T>(
+    /// Upgrades the HTTP connection to a WebSocket connection, optionally
+    /// attaching owned per-socket user data `T`.
+    ///
+    /// When `user_data` is `Some(val)`, it is heap-allocated and stored in
+    /// uWebSockets' per-socket `void *` slot; `T` must match the `T` type
+    /// parameter of the [`crate::websocket_behavior::WebSocketBehavior`]
+    /// registered on this route so that `close_handler` reclaims it with the
+    /// matching type. Passing `None::<()>` is compatible with any route type.
+    pub fn upgrade<T: 'static>(
         mut self,
         ws_key: &str,
         ws_protocol: Option<&str>,
         ws_extensions: Option<&str>,
         context: UpgradeContext,
-        user_data: Option<&mut T>,
-    ) where
-        T: Sized,
-    {
+        user_data: Option<T>,
+    ) {
         let user_data = user_data
-            .map(|data| data as *mut _ as *mut c_void)
+            .map(|data| Box::into_raw(Box::new(data)) as *mut c_void)
             .unwrap_or(null_mut());
 
         let protocol_ptr = ws_protocol.map(|ext| ext.as_ptr()).unwrap_or(null());

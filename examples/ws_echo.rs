@@ -17,7 +17,7 @@ fn main() {
 
     let compressor: u32 = CompressOptions::SharedCompressor.into();
     let decompressor: u32 = CompressOptions::SharedDecompressor.into();
-    let echo_behavior = WebSocketBehavior {
+    let echo_behavior = WebSocketBehavior::<false, ()> {
         compression: compressor | decompressor,
         max_payload_length: 1024,
         idle_timeout: 111,
@@ -33,7 +33,7 @@ fn main() {
         })),
         open: None,
         message: Some(Box::new(|ws, message, opcode| {
-            ws.send_with_options(message, opcode, false, true);
+            let _ = ws.send_with_options(message, opcode, false, true);
         })),
         ping: Some(Box::new(|_, message| {
             println!("Got PING, message: {message:#?}");
