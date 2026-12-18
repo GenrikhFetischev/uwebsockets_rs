@@ -1,10 +1,25 @@
 on: push
-name: Clippy check
+name: Sync release candidate
+permissions:
+  contents: read
 jobs:
   clippy_check:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: GenrikhFetischev/libuwebsockets-sys
+          ref: ddde50c1129c9d3f17395a53b786c75bb1f1b21a
+          path: .candidate/sys
+          submodules: recursive
+          persist-credentials: false
+      - name: Resolve the unpublished sys candidate
+        run: |
+          mkdir -p .cargo
+          printf '[patch.crates-io]\nlibuwebsockets-sys = { path = ".candidate/sys" }\n' > .cargo/config.toml
       - run: rustup component add clippy
       - run: |
           sudo apt-get update
