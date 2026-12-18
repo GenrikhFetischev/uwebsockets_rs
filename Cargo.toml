@@ -1,6 +1,6 @@
 [package]
 name = "uwebsockets_rs"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 authors = ["Genrikh Fetishchev <genrikhfetischev@gmail.com>"]
 description = "Rust wrapper for the uWebSockets"
@@ -26,7 +26,7 @@ native-access = []
 
 [dependencies]
 base64 = "0.22"
-libuwebsockets-sys = { version = "0.1.0", default-features = false }
+libuwebsockets-sys = { version = "0.2.0", default-features = false }
 tracing = "0.1"
 
 

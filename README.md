@@ -1,5 +1,11 @@
 # Rust wrapper for [uWebSockets](https://github.com/uNetworking/uWebSockets)
 
+## Migration to 0.2.0
+
+Upgrade both wrappers and any direct `libuwebsockets-sys` dependency to
+0.2.0 together. High-level handlers keep their signatures. Rebuild native
+consumers and reinstall system libraries with matching ABI 2 headers and TLS mode.
+
 ## Migration to 0.1.0
 
 Borrow HttpRequest only inside its callback. Copy any values needed later.
@@ -12,8 +18,10 @@ Use matching 0.1.0 bindings. To build without TLS disable defaults and enable
 
 ## Local checks
 
-Run `cargo test --locked` from this repository. Cargo downloads libuwebsockets-sys 0.1.0
-from crates.io. No sibling checkout is required.
+Before publication, use the parent workspace and its local overrides.
+After dependencies are published, refresh the standalone lockfile with
+`cargo metadata --format-version 1` outside the parent workspace, review
+registry checksums and run `cargo test --locked`.
 
 ## Usage
 
@@ -21,7 +29,7 @@ Add `uwebsockets_rs` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-uwebsockets_rs = "0.1.0"
+uwebsockets_rs = "0.2.0"
 ```
 
 Native library compilation and linking (`libuv`, `openssl`, `zlib`, and the C++ standard library) are handled automatically by [`libuwebsockets-sys`](https://github.com/GenrikhFetischev/libuwebsockets-sys) — no custom `build.rs` is required in downstream crates.
