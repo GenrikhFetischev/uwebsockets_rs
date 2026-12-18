@@ -22,6 +22,8 @@ pub enum UwsError {
     UnknownSendStatus(u32),
     /// An unrecognized WebSocket `Opcode` value was returned by uWebSockets.
     UnknownOpcode(u32),
+    /// Creating the underlying uWebSockets application failed.
+    AppCreationFailed,
 }
 
 impl fmt::Display for UwsError {
@@ -44,6 +46,7 @@ impl fmt::Display for UwsError {
             Self::UnknownOpcode(value) => {
                 write!(f, "unknown WebSocket opcode from uWebSockets: {value}")
             }
+            Self::AppCreationFailed => write!(f, "failed to create uWebSockets application"),
         }
     }
 }
@@ -58,7 +61,8 @@ impl std::error::Error for UwsError {
             | Self::CallbackPanicked
             | Self::MissingHeader(_)
             | Self::UnknownSendStatus(_)
-            | Self::UnknownOpcode(_) => None,
+            | Self::UnknownOpcode(_)
+            | Self::AppCreationFailed => None,
         }
     }
 }

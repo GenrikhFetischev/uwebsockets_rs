@@ -6,12 +6,13 @@ use std::ffi::{c_char, c_int};
 use std::ptr::null_mut;
 
 use libuwebsockets_sys::{
-    us_listen_socket_t, uws_app_any, uws_app_close, uws_app_connect, uws_app_delete, uws_app_get,
-    uws_app_listen, uws_app_listen_config_t, uws_app_options, uws_app_patch, uws_app_post,
-    uws_app_put, uws_app_run, uws_app_t, uws_app_trace, uws_create_app, uws_method_handler,
-    uws_req_t, uws_res_t, uws_ws,
+    us_listen_socket_t, uws_app_any, uws_app_close, uws_app_connect, uws_app_delete,
+    uws_app_destroy, uws_app_get, uws_app_listen, uws_app_listen_config_t, uws_app_options,
+    uws_app_patch, uws_app_post, uws_app_put, uws_app_run, uws_app_t, uws_app_trace,
+    uws_constructor_failed, uws_create_app, uws_method_handler, uws_req_t, uws_res_t, uws_ws,
 };
 
+use crate::error::UwsError;
 use crate::http_request::HttpRequest;
 use crate::http_response::HttpResponseStruct;
 use crate::listen_socket::ListenSocket;
@@ -71,20 +72,26 @@ pub struct Application<const SSL: bool> {
 }
 
 impl<const SSL: bool> Application<SSL> {
-    pub fn new(socket_config: UsSocketContextOptions) -> Self {
-        let socket_context_options: UsSocketContextOptionsCRepr = socket_config.into();
+    pub fn new(socket_config: UsSocketContextOptions) -> Result<Self, UwsError> {
+        let socket_context_options = UsSocketContextOptionsCRepr::try_from(socket_config)?;
         let native_config = socket_context_options.to_ffi();
 
-        unsafe {
-            Self {
-                routes_data: Vec::new(),
-                ws_callbacks_data: Vec::new(),
-                _socket_context_options: socket_context_options,
-                native: NativeApp {
-                    app_ptr: uws_create_app(SSL as i32, native_config),
-                },
+        let app_ptr = unsafe { uws_create_app(SSL as c_int, native_config) };
+        let failed =
+            app_ptr.is_null() || unsafe { uws_constructor_failed(SSL as c_int, app_ptr) };
+        if failed {
+            if !app_ptr.is_null() {
+                unsafe { uws_app_destroy(SSL as c_int, app_ptr) };
             }
+            return Err(UwsError::AppCreationFailed);
         }
+
+        Ok(Self {
+            routes_data: Vec::new(),
+            ws_callbacks_data: Vec::new(),
+            _socket_context_options: socket_context_options,
+            native: NativeApp { app_ptr },
+        })
     }
 
     pub fn ws<T: 'static>(
@@ -92,7 +99,7 @@ impl<const SSL: bool> Application<SSL> {
         pattern: &str,
         websocket_behavior: WebSocketBehavior<SSL, T>,
     ) -> &mut Self {
-        let pattern_c = CString::new(pattern).expect("key_file_name contains 0 byte");
+        let pattern_c = CString::new(pattern).expect("route pattern contains interior NUL byte");
         let (behavior, user_callbacks) = websocket_behavior.into();
         let owned = OwnedWsCallbacks::new(user_callbacks);
         let user_callbacks_ptr = owned.as_ptr();
@@ -124,7 +131,7 @@ impl<const SSL: bool> Application<SSL> {
     where
         H: Fn(HttpResponseStruct<SSL>, HttpRequest) + 'static + Unpin,
     {
-        let pattern_c = CString::new(pattern).expect("key_file_name contains 0 byte");
+        let pattern_c = CString::new(pattern).expect("route pattern contains interior NUL byte");
 
         unsafe {
             self.routes_data.push(Box::pin(Box::new(handler)));
@@ -223,14 +230,14 @@ impl<const SSL: bool> Application<SSL> {
     pub fn listen(
         &mut self,
         port: i32,
-        handler: Option<impl FnOnce(ListenSocket) + 'static + Unpin>,
+        handler: Option<impl FnOnce(Option<ListenSocket>) + 'static + Unpin>,
     ) -> &mut Self {
         let user_data = if let Some(handler) = handler {
-            let listen_hanler: Box<Box<dyn FnOnce(ListenSocket)>> =
-                Box::new(Box::new(move |listen_socket: ListenSocket| {
+            let listen_handler: Box<Box<dyn FnOnce(Option<ListenSocket>)>> =
+                Box::new(Box::new(move |listen_socket: Option<ListenSocket>| {
                     handler(listen_socket)
                 }));
-            let user_data_ptr = Box::into_raw(listen_hanler);
+            let user_data_ptr = Box::into_raw(listen_handler);
             user_data_ptr as *mut c_void
         } else {
             null_mut()
@@ -246,6 +253,15 @@ impl<const SSL: bool> Application<SSL> {
             );
         }
         self
+    }
+}
+
+impl<const SSL: bool> Drop for Application<SSL> {
+    fn drop(&mut self) {
+        if !self.native.app_ptr.is_null() {
+            unsafe { uws_app_destroy(SSL as c_int, self.native.app_ptr) };
+            self.native.app_ptr = null_mut();
+        }
     }
 }
 
@@ -275,9 +291,21 @@ unsafe extern "C" fn on_listen(
     _: uws_app_listen_config_t,
     user_data: *mut std::os::raw::c_void,
 ) {
-    if !user_data.is_null() {
-        let listen_handler = Box::from_raw(user_data as *mut Box<dyn FnOnce(ListenSocket)>);
-        listen_handler(ListenSocket { listen_socket_ptr });
+    if user_data.is_null() {
+        return;
+    }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let listen_handler =
+            Box::from_raw(user_data as *mut Box<dyn FnOnce(Option<ListenSocket>)>);
+        let listen_socket = if listen_socket_ptr.is_null() {
+            None
+        } else {
+            Some(ListenSocket { listen_socket_ptr })
+        };
+        listen_handler(listen_socket);
+    }));
+    if result.is_err() {
+        log::error!("[uwebsockets_rs] panic caught in listen callback");
     }
 }
 
@@ -342,5 +370,43 @@ mod tests {
         assert_eq!(drops.load(Ordering::SeqCst), 0);
         drop(owned);
         assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn app_new_rejects_interior_nul_in_socket_options() {
+        let options = UsSocketContextOptions {
+            cert_file_name: Some(String::from("bad\0cert.pem")),
+            ..Default::default()
+        };
+        let err = App::new(options)
+            .err()
+            .expect("interior NUL in socket options should fail");
+        assert!(matches!(err, UwsError::InteriorNul(_)));
+    }
+
+    #[test]
+    fn app_listen_reports_ephemeral_port_and_closes_cleanly() {
+        let bound_port = Arc::new(AtomicUsize::new(0));
+        let bound_port_cb = Arc::clone(&bound_port);
+
+        let mut app = App::new(UsSocketContextOptions::default())
+            .expect("creating plain App with default options should succeed");
+        app.listen(
+            0,
+            Some(move |socket: Option<ListenSocket>| {
+                let socket = socket.expect("listening on ephemeral port 0 should succeed");
+                let port = socket
+                    .local_port::<false>()
+                    .expect("bound listen socket should report a non-zero port");
+                bound_port_cb.store(usize::from(port), Ordering::SeqCst);
+                socket.close::<false>();
+            }),
+        );
+        app.run();
+
+        assert!(
+            bound_port.load(Ordering::SeqCst) > 0,
+            "expected listen callback to observe a non-zero ephemeral port"
+        );
     }
 }
