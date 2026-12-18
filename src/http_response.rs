@@ -812,6 +812,109 @@ mod tests {
     }
 
     #[test]
+    fn native_upload_registrations_release_on_replacement_end_and_disconnect() {
+        use crate::{app::App, listen_socket::ListenSocket};
+        use std::{
+            io::{Read, Write},
+            net::TcpStream,
+            sync::mpsc,
+            time::Duration,
+        };
+
+        const ROUNDS: usize = 16;
+        let timeout = Duration::from_secs(5);
+        let (ready, port) = mpsc::channel();
+        let (registered, observed) = mpsc::channel();
+        let (finished, result) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let drops = Arc::new(AtomicUsize::new(0));
+            let states = Rc::new(RefCell::new(Vec::new()));
+            let listener = Rc::new(RefCell::new(None::<ListenSocket>));
+            let mut app = App::new(Default::default()).unwrap();
+            let counts = drops.clone();
+            let refs = states.clone();
+            app.post("/upload", move |mut res, req| {
+                refs.borrow_mut().push(Rc::downgrade(&res.callbacks));
+                let old = DropCounter(counts.clone());
+                res.on_data(move |_, _| {
+                    let _ = &old;
+                });
+                let current = DropCounter(counts.clone());
+                let pending = Rc::new(RefCell::new(None::<HttpResponse>));
+                let response = pending.clone();
+                res.on_data(move |_, last| {
+                    let _ = &current;
+                    if last {
+                        if let Some(res) = response.borrow_mut().take() {
+                            res.end(Some(b"ok"), true);
+                        }
+                    }
+                });
+                let abort = DropCounter(counts.clone());
+                res.on_aborted(move || drop(abort));
+                let _ = registered.send(());
+                if req.get_header_bytes("x-early").is_some() {
+                    res.end(Some(b"ok"), true);
+                } else {
+                    pending.replace(Some(res));
+                }
+            });
+            let stop = listener.clone();
+            app.get("/stop", move |res, _| {
+                stop.borrow_mut().take().unwrap().close();
+                res.end(None, true);
+            });
+            app.listen_addr(
+                "127.0.0.1:0".parse().unwrap(),
+                Some(move |socket: Option<ListenSocket>| {
+                    let socket = socket.unwrap();
+                    let bound = socket.local_port().unwrap();
+                    listener.replace(Some(socket));
+                    ready.send(bound).unwrap();
+                }),
+            );
+            app.run();
+            // Check before app destruction, while a leaked native registration
+            // could still be reachable and invisible to an exit-only scan.
+            let live = states
+                .borrow()
+                .iter()
+                .filter(|s| s.upgrade().is_some())
+                .count();
+            let _ = finished.send((states.borrow().len(), live, drops.load(Ordering::SeqCst)));
+        });
+        let addr = ("127.0.0.1", port.recv_timeout(timeout).unwrap());
+        for _ in 0..ROUNDS {
+            for mode in ["complete", "early", "abort"] {
+                let mut stream = TcpStream::connect(addr).unwrap();
+                stream.set_read_timeout(Some(timeout)).unwrap();
+                let extra = if mode == "early" {
+                    "X-Early: 1\r\n"
+                } else {
+                    ""
+                };
+                write!(stream, "POST /upload HTTP/1.1\r\nHost: localhost\r\n{extra}Content-Length: 2\r\nConnection: close\r\n\r\na").unwrap();
+                observed.recv_timeout(timeout).unwrap();
+                if mode == "abort" {
+                    continue;
+                }
+                if mode == "complete" {
+                    stream.write_all(b"b").unwrap();
+                }
+                let mut bytes = Vec::new();
+                stream.read_to_end(&mut bytes).unwrap();
+                assert!(bytes.ends_with(b"\r\n\r\nok"));
+            }
+        }
+        let mut stop = TcpStream::connect(addr).unwrap();
+        stop.write_all(b"GET /stop HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let counts = result.recv_timeout(timeout).unwrap();
+        server.join().unwrap();
+        assert_eq!(counts, (ROUNDS * 3, 0, ROUNDS * 9));
+    }
+
+    #[test]
     fn normal_completion_drops_all_callbacks_and_rc_once() {
         let abort_drops = Arc::new(AtomicUsize::new(0));
         let data_drops = Arc::new(AtomicUsize::new(0));
