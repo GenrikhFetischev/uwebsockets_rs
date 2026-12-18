@@ -17,18 +17,10 @@ thread_local! {
 
 static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
 
-fn main() {
-    let config = UsSocketContextOptions {
-        key_file_name: None,
-        cert_file_name: None,
-        passphrase: None,
-        dh_params_file_name: None,
-        ca_file_name: None,
-        ssl_ciphers: None,
-        ssl_prefer_low_memory_usage: None,
-    };
+fn main() -> Result<(), uwebsockets_rs::UwsError> {
+    let config = UsSocketContextOptions::default();
 
-    App::new(config)
+    App::new(config)?
         .get("/get", |res: HttpResponse, req| {
             println!("{:?}", req.get_full_url());
             let headers = req.get_headers();
@@ -46,8 +38,9 @@ fn main() {
         })
         .post("/long", body)
         .get("/async", async_http_handler)
-        .listen(3001, None::<fn(ListenSocket)>)
+        .listen(3001, None::<fn(Option<ListenSocket>)>)
         .run();
+    Ok(())
 }
 
 fn body(mut res: HttpResponse, req: HttpRequest) {

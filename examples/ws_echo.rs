@@ -4,16 +4,8 @@ use uwebsockets_rs::listen_socket::ListenSocket;
 use uwebsockets_rs::us_socket_context_options::UsSocketContextOptions;
 use uwebsockets_rs::websocket_behavior::{CompressOptions, WebSocketBehavior};
 
-fn main() {
-    let config = UsSocketContextOptions {
-        key_file_name: None,
-        cert_file_name: None,
-        passphrase: None,
-        dh_params_file_name: None,
-        ca_file_name: None,
-        ssl_ciphers: None,
-        ssl_prefer_low_memory_usage: None,
-    };
+fn main() -> Result<(), uwebsockets_rs::UwsError> {
+    let config = UsSocketContextOptions::default();
 
     let compressor: u32 = CompressOptions::SharedCompressor.into();
     let decompressor: u32 = CompressOptions::SharedDecompressor.into();
@@ -50,8 +42,9 @@ fn main() {
         subscription: None,
     };
 
-    App::new(config)
+    App::new(config)?
         .ws("/", echo_behavior)
-        .listen(3001, None::<fn(ListenSocket)>)
+        .listen(3001, None::<fn(Option<ListenSocket>)>)
         .run();
+    Ok(())
 }
