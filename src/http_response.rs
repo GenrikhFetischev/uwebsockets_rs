@@ -827,19 +827,24 @@ mod tests {
         let (registered, observed) = mpsc::channel();
         let (finished, result) = mpsc::channel();
         let server = std::thread::spawn(move || {
-            let drops = Arc::new(AtomicUsize::new(0));
+            let drops = Rc::new(RefCell::new(Vec::new()));
             let states = Rc::new(RefCell::new(Vec::new()));
             let listener = Rc::new(RefCell::new(None::<ListenSocket>));
             let mut app = App::new(Default::default()).unwrap();
             let counts = drops.clone();
+            let track = move || {
+                let count = Arc::new(AtomicUsize::new(0));
+                counts.borrow_mut().push(count.clone());
+                DropCounter(count)
+            };
             let refs = states.clone();
             app.post("/upload", move |mut res, req| {
                 refs.borrow_mut().push(Rc::downgrade(&res.callbacks));
-                let old = DropCounter(counts.clone());
+                let old = track();
                 res.on_data(move |_, _| {
                     let _ = &old;
                 });
-                let current = DropCounter(counts.clone());
+                let current = track();
                 let pending = Rc::new(RefCell::new(None::<HttpResponse>));
                 let response = pending.clone();
                 res.on_data(move |_, last| {
@@ -850,7 +855,7 @@ mod tests {
                         }
                     }
                 });
-                let abort = DropCounter(counts.clone());
+                let abort = track();
                 res.on_aborted(move || drop(abort));
                 let _ = registered.send(());
                 if req.get_header_bytes("x-early").is_some() {
@@ -881,7 +886,12 @@ mod tests {
                 .iter()
                 .filter(|s| s.upgrade().is_some())
                 .count();
-            let _ = finished.send((states.borrow().len(), live, drops.load(Ordering::SeqCst)));
+            let releases: Vec<_> = drops
+                .borrow()
+                .iter()
+                .map(|count| count.load(Ordering::SeqCst))
+                .collect();
+            let _ = finished.send((states.borrow().len(), live, releases));
         });
         let addr = ("127.0.0.1", port.recv_timeout(timeout).unwrap());
         for _ in 0..ROUNDS {
@@ -911,7 +921,7 @@ mod tests {
             .unwrap();
         let counts = result.recv_timeout(timeout).unwrap();
         server.join().unwrap();
-        assert_eq!(counts, (ROUNDS * 3, 0, ROUNDS * 9));
+        assert_eq!(counts, (ROUNDS * 3, 0, vec![1; ROUNDS * 9]));
     }
 
     #[test]
