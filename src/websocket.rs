@@ -1,6 +1,22 @@
 use std::ffi::{c_char, c_int, c_void};
 use std::fmt::Debug;
-use std::marker::PhantomData;
+use std::{
+    cell::{Cell, RefCell},
+    rc::{Rc, Weak},
+};
+
+pub(crate) struct SocketState<T> {
+    pub(crate) closed: Cell<bool>,
+    data: RefCell<Option<T>>,
+}
+impl<T> SocketState<T> {
+    pub(crate) fn register(data: Option<T>) -> *mut c_void {
+        Rc::into_raw(Rc::new(Self {
+            closed: Cell::new(false),
+            data: RefCell::new(data),
+        })) as *mut c_void
+    }
+}
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr::null;
 
@@ -40,18 +56,37 @@ pub type WebSocketSSL<T = ()> = WebSocketStruct<true, T>;
 /// ```
 pub struct WebSocketStruct<const SSL: bool, T: 'static = ()> {
     native: *mut uws_websocket_t,
-    _user_data: PhantomData<*mut T>,
+    state: Weak<SocketState<T>>,
 }
 
 impl<const SSL: bool, T: 'static> WebSocketStruct<SSL, T> {
-    pub fn new(native: *mut uws_websocket_t) -> Self {
-        WebSocketStruct {
-            native,
-            _user_data: PhantomData,
-        }
+    pub(crate) fn new(native: *mut uws_websocket_t) -> Self {
+        let state = if native.is_null() {
+            Weak::new()
+        } else {
+            // SAFETY: all routes install a typed registration during upgrade.
+            // Borrow its raw strong count without consuming it until close.
+            let ptr = unsafe { uws_ws_get_user_data(SSL as c_int, native) };
+            if ptr.is_null() {
+                Weak::new()
+            } else {
+                let owner = std::mem::ManuallyDrop::new(unsafe {
+                    Rc::from_raw(ptr.cast::<SocketState<T>>())
+                });
+                Rc::downgrade(&owner)
+            }
+        };
+        Self { native, state }
+    }
+
+    fn live(&self) -> bool {
+        self.state.upgrade().is_some_and(|s| !s.closed.get())
     }
 
     pub fn close(&self) {
+        if !self.live() {
+            return;
+        }
         unsafe {
             uws_ws_close(SSL as c_int, self.native);
         }
@@ -63,6 +98,9 @@ impl<const SSL: bool, T: 'static> WebSocketStruct<SSL, T> {
         compress: bool,
         opcode: Opcode,
     ) -> Result<SendStatus, UwsError> {
+        if !self.live() {
+            return Err(UwsError::Closed);
+        }
         let message_ptr = message.as_ptr() as *const c_char;
         let message_len = message.len();
         let send_status = unsafe {
@@ -83,6 +121,9 @@ impl<const SSL: bool, T: 'static> WebSocketStruct<SSL, T> {
         message: &[u8],
         compress: bool,
     ) -> Result<SendStatus, UwsError> {
+        if !self.live() {
+            return Err(UwsError::Closed);
+        }
         let message_ptr = message.as_ptr() as *const c_char;
         let message_len = message.len();
         let send_status = unsafe {
@@ -98,6 +139,9 @@ impl<const SSL: bool, T: 'static> WebSocketStruct<SSL, T> {
     }
 
     pub fn send_fragment(&self, message: &[u8], compress: bool) -> Result<SendStatus, UwsError> {
+        if !self.live() {
+            return Err(UwsError::Closed);
+        }
         let message_ptr = message.as_ptr() as *const c_char;
         let message_len = message.len();
         let send_status = unsafe {
@@ -117,6 +161,9 @@ impl<const SSL: bool, T: 'static> WebSocketStruct<SSL, T> {
         message: &[u8],
         compress: bool,
     ) -> Result<SendStatus, UwsError> {
+        if !self.live() {
+            return Err(UwsError::Closed);
+        }
         let message_ptr = message.as_ptr() as *const c_char;
         let message_len = message.len();
         let send_status = unsafe {
@@ -132,6 +179,9 @@ impl<const SSL: bool, T: 'static> WebSocketStruct<SSL, T> {
     }
 
     pub fn send(&self, message: &[u8], opcode: Opcode) -> Result<SendStatus, UwsError> {
+        if !self.live() {
+            return Err(UwsError::Closed);
+        }
         let message_ptr = message.as_ptr() as *const c_char;
         let message_len = message.len();
         let send_status = unsafe {
@@ -153,6 +203,9 @@ impl<const SSL: bool, T: 'static> WebSocketStruct<SSL, T> {
         compress: bool,
         fin: bool,
     ) -> Result<SendStatus, UwsError> {
+        if !self.live() {
+            return Err(UwsError::Closed);
+        }
         let message_ptr = message.as_ptr() as *const c_char;
         let message_len = message.len();
         let send_status = unsafe {
@@ -170,6 +223,9 @@ impl<const SSL: bool, T: 'static> WebSocketStruct<SSL, T> {
     }
 
     pub fn end(&self, code: i32, message: Option<&str>) {
+        if !self.live() {
+            return;
+        }
         let (message_ptr, message_len) = if let Some(message) = message {
             let message_ptr = message.as_ptr() as *const c_char;
             let message_len = message.len();
@@ -189,6 +245,9 @@ impl<const SSL: bool, T: 'static> WebSocketStruct<SSL, T> {
     where
         F: FnOnce(&mut Self),
     {
+        if !self.live() {
+            return;
+        }
         let mut ctx = CorkContext {
             ws: self,
             f: Some(handler),
@@ -205,26 +264,38 @@ impl<const SSL: bool, T: 'static> WebSocketStruct<SSL, T> {
     }
 
     pub fn subscribe(&self, topic: &str) -> bool {
+        if !self.live() {
+            return false;
+        }
         let topic_ptr = topic.as_ptr() as *const c_char;
         let topic_len = topic.len();
         unsafe { uws_ws_subscribe(SSL as c_int, self.native, topic_ptr, topic_len) }
     }
 
     pub fn unsubscribe(&self, topic: &str) -> bool {
+        if !self.live() {
+            return false;
+        }
         let topic_ptr = topic.as_ptr() as *const c_char;
         let topic_len = topic.len();
         unsafe { uws_ws_unsubscribe(SSL as c_int, self.native, topic_ptr, topic_len) }
     }
 
     pub fn is_subscribed(&self, topic: &str) -> bool {
+        if !self.live() {
+            return false;
+        }
         let topic_ptr = topic.as_ptr() as *const c_char;
         let topic_len = topic.len();
         unsafe { uws_ws_is_subscribed(SSL as c_int, self.native, topic_ptr, topic_len) }
     }
 
-    pub fn iterate_topics(&self) -> Vec<Result<&str, UwsError>> {
-        let mut buf: Vec<Result<&str, UwsError>> = Vec::new();
-        let buf_ptr: *mut Vec<Result<&str, UwsError>> = &mut buf;
+    pub fn iterate_topics(&self) -> Vec<Result<String, UwsError>> {
+        if !self.live() {
+            return Vec::new();
+        }
+        let mut buf: Vec<Result<String, UwsError>> = Vec::new();
+        let buf_ptr: *mut Vec<Result<String, UwsError>> = &mut buf;
         unsafe {
             uws_ws_iterate_topics(
                 SSL as c_int,
@@ -238,6 +309,9 @@ impl<const SSL: bool, T: 'static> WebSocketStruct<SSL, T> {
     }
 
     pub fn publish(&self, topic: &str, message: &[u8]) -> bool {
+        if !self.live() {
+            return false;
+        }
         unsafe {
             let topic_ptr = topic.as_ptr() as *const c_char;
             let topic_len = topic.len();
@@ -261,6 +335,9 @@ impl<const SSL: bool, T: 'static> WebSocketStruct<SSL, T> {
         opcode: Opcode,
         compress: bool,
     ) -> bool {
+        if !self.live() {
+            return false;
+        }
         unsafe {
             let topic_ptr = topic.as_ptr() as *const c_char;
             let topic_len = topic.len();
@@ -280,49 +357,60 @@ impl<const SSL: bool, T: 'static> WebSocketStruct<SSL, T> {
     }
 
     pub fn get_buffered_amount(&self) -> u32 {
+        if !self.live() {
+            return 0;
+        }
         unsafe { uws_ws_get_buffered_amount(SSL as c_int, self.native) }
     }
 
-    pub fn get_remote_address(&self) -> &[u8] {
+    pub fn get_remote_address(&self) -> Vec<u8> {
+        if !self.live() {
+            return Vec::new();
+        }
         unsafe {
             read_bytes_from_with_ssl::<SSL, _, uws_websocket_t>(
                 self,
                 self.native,
                 uws_ws_get_remote_address,
             )
+            .to_vec()
         }
     }
 
-    pub fn get_remote_address_as_text(&self) -> Result<&str, UwsError> {
+    pub fn get_remote_address_as_text(&self) -> Result<String, UwsError> {
+        if !self.live() {
+            return Err(UwsError::Closed);
+        }
         unsafe {
             read_str_from_with_ssl::<SSL, _, uws_websocket_t>(
                 self,
                 self.native,
                 uws_ws_get_remote_address_as_text,
             )
+            .map(str::to_owned)
         }
     }
 
-    /// Returns a shared reference to the typed per-socket user data supplied at
-    /// [`crate::http_response::HttpResponseStruct::upgrade`], if any.
-    pub fn user_data(&self) -> Option<&T> {
-        if self.native.is_null() {
-            return None;
-        }
-        let user_data_ptr = unsafe { uws_ws_get_user_data(SSL as c_int, self.native) };
-        let user_data_ptr = user_data_ptr as *const T;
-        unsafe { user_data_ptr.as_ref() }
+    /// A temporary strong reference keeps data alive across reentrant close.
+    pub fn with_user_data<R>(&self, f: impl FnOnce(&T) -> R) -> Result<Option<R>, UwsError> {
+        let state = self.state.upgrade().ok_or(UwsError::Closed)?;
+        let data = state
+            .data
+            .try_borrow()
+            .map_err(|_| UwsError::BorrowConflict)?;
+        Ok(data.as_ref().map(f))
     }
 
-    /// Returns an exclusive reference to the typed per-socket user data supplied
-    /// at [`crate::http_response::HttpResponseStruct::upgrade`], if any.
-    pub fn user_data_mut(&mut self) -> Option<&mut T> {
-        if self.native.is_null() {
-            return None;
-        }
-        let user_data_ptr = unsafe { uws_ws_get_user_data(SSL as c_int, self.native) };
-        let user_data_ptr = user_data_ptr as *mut T;
-        unsafe { user_data_ptr.as_mut() }
+    pub fn with_user_data_mut<R>(
+        &self,
+        f: impl FnOnce(&mut T) -> R,
+    ) -> Result<Option<R>, UwsError> {
+        let state = self.state.upgrade().ok_or(UwsError::Closed)?;
+        let mut data = state
+            .data
+            .try_borrow_mut()
+            .map_err(|_| UwsError::BorrowConflict)?;
+        Ok(data.as_mut().map(f))
     }
 }
 
@@ -412,7 +500,7 @@ where
     }))
     .is_err()
     {
-        log::error!("[uwebsockets_rs] panic caught in WebSocket cork callback");
+        tracing::error!("[uwebsockets_rs] panic caught in WebSocket cork callback");
     }
 }
 
@@ -422,8 +510,8 @@ unsafe extern "C" fn topic_iterator(topic: *const c_char, length: usize, user_da
     }
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let topic = read_str_from_ptr(topic, length);
-        let buf = &mut *(user_data as *mut Vec<Result<&str, UwsError>>);
-        buf.push(topic);
+        let buf = &mut *(user_data as *mut Vec<Result<String, UwsError>>);
+        buf.push(topic.map(str::to_owned));
     }));
 }
 
@@ -486,7 +574,7 @@ mod tests {
 
         invoke_cork(&mut ws, |socket| {
             assert!(socket.native.is_null());
-            assert!(socket.user_data().is_none());
+            assert!(socket.with_user_data(|_| ()).is_err());
             local_counter += 7;
         });
         assert_eq!(local_counter, 7);

@@ -1,6 +1,6 @@
 [package]
 name = "uwebsockets_rs"
-version = "0.0.11"
+version = "0.1.0"
 edition = "2021"
 authors = ["Genrikh Fetishchev <genrikhfetischev@gmail.com>"]
 description = "Rust wrapper for the uWebSockets"
@@ -9,18 +9,17 @@ homepage = "https://github.com/GenrikhFetischev/uwebsockets_rs"
 keywords = ["http", "websocket", "server", "uwebsockets"]
 
 
-[profile.dev]
-debug = true
-[profile.dev.build-override]
-debug = true
-
 [features]
+default = ["tls", "vendored"]
+tls = ["libuwebsockets-sys/tls"]
+vendored = ["libuwebsockets-sys/vendored"]
 native-access = []
 
 
 [dependencies]
-libuwebsockets-sys = { version = "0.0.10", features = ["uws_vendored"] }
-log = "0.4"
+base64 = "0.22"
+libuwebsockets-sys = { version = "0.1.0", default-features = false }
+tracing = "0.1"
 
 
 

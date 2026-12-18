@@ -25,11 +25,11 @@ fn main() -> Result<(), uwebsockets_rs::UwsError> {
         open: Some(Box::new(|ws| {
             println!("WS is opened");
 
-            let data = ws.user_data();
+            let data = ws.with_user_data(|data| *data);
             println!("{data:#?}");
         })),
         message: Some(Box::new(|ws, message, opcode| {
-            let user_data = ws.user_data();
+            let user_data = ws.with_user_data(|data| *data);
             println!("User data: {user_data:#?}");
             println!("{message:#?}");
             if opcode == Opcode::Text {
@@ -64,14 +64,5 @@ fn main() -> Result<(), uwebsockets_rs::UwsError> {
 }
 
 fn upgrade_handler(res: HttpResponse, req: HttpRequest, context: UpgradeContext) {
-    let ws_key_string = req
-        .get_header("sec-websocket-key")
-        .expect("There is no sec-websocket-key in req headers")
-        .expect("sec-websocket-key header is not valid UTF-8");
-    let ws_protocol = req.get_header("sec-websocket-protocol").and_then(Result::ok);
-    let ws_extensions = req
-        .get_header("sec-websocket-extensions")
-        .and_then(Result::ok);
-
-    res.upgrade(ws_key_string, ws_protocol, ws_extensions, context, None::<()>);
+    let _ = HttpResponse::default_upgrade(res, req, context);
 }

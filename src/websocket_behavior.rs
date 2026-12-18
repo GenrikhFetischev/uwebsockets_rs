@@ -132,7 +132,7 @@ pub struct WebSocketBehavior<const SSL: bool, T: 'static = ()> {
     pub send_pings_automatically: bool,
     // /* Maximum socket lifetime in minutes before forced closure (defaults to disabled) */
     pub max_lifetime: u16,
-    pub upgrade: Option<WsUpgradeHandler<SSL>>,
+    pub upgrade: Option<WsUpgradeHandler<SSL, T>>,
     pub open: Option<WsOpenHandler<SSL, T>>,
     pub message: Option<WsMessageHandler<SSL, T>>,
     pub ping: Option<WsPingPongHandler<SSL, T>>,
@@ -142,8 +142,8 @@ pub struct WebSocketBehavior<const SSL: bool, T: 'static = ()> {
     pub subscription: Option<WsSubscriptionHandler<SSL, T>>,
 }
 
-pub type WsUpgradeHandler<const SSL: bool> =
-    Box<dyn Fn(HttpResponseStruct<SSL>, HttpRequest, UpgradeContext)>;
+pub type WsUpgradeHandler<const SSL: bool, T = ()> =
+    Box<dyn Fn(HttpResponseStruct<SSL>, HttpRequest, UpgradeContext<SSL, T>)>;
 pub type WsOpenHandler<const SSL: bool, T = ()> = Box<dyn Fn(WebSocketStruct<SSL, T>)>;
 pub type WsMessageHandler<const SSL: bool, T = ()> =
     Box<dyn Fn(WebSocketStruct<SSL, T>, &[u8], Opcode)>;
@@ -156,7 +156,7 @@ pub type WsSubscriptionHandler<const SSL: bool, T = ()> =
 pub type WsDrainHandler<const SSL: bool, T = ()> = Box<dyn Fn(WebSocketStruct<SSL, T>)>;
 
 pub struct UserCallbacks<const SSL: bool, T: 'static = ()> {
-    pub upgrade: Option<WsUpgradeHandler<SSL>>,
+    pub upgrade: Option<WsUpgradeHandler<SSL, T>>,
     pub open: Option<WsOpenHandler<SSL, T>>,
     pub message: Option<WsMessageHandler<SSL, T>>,
     pub ping: Option<WsPingPongHandler<SSL, T>>,
@@ -181,10 +181,7 @@ impl<const SSL: bool, T: 'static> From<WebSocketBehavior<SSL, T>>
             subscription: value.subscription.take(),
         };
 
-        let upgrade = user_callbacks
-            .upgrade
-            .as_ref()
-            .map(|_| upgrade_handler::<SSL, T> as _);
+        let upgrade = Some(upgrade_handler::<SSL, T> as _);
         let open = user_callbacks
             .open
             .as_ref()
@@ -205,7 +202,7 @@ impl<const SSL: bool, T: 'static> From<WebSocketBehavior<SSL, T>>
             .pong
             .as_ref()
             .map(|_| pong_handler::<SSL, T> as _);
-        // Always register close_handler so owned per-socket Box<T> user data is
+        // Always register close_handler so owned per-socket registration user data is
         // reclaimed deterministically even when no user close callback is set.
         let close = Some(close_handler::<SSL, T> as _);
         let subscription = user_callbacks
@@ -249,12 +246,21 @@ impl<const SSL: bool, T: 'static> From<WebSocketBehavior<SSL, T>>
 /// fn assert_sync<T: Sync>() {}
 /// assert_sync::<uwebsockets_rs::websocket_behavior::UpgradeContext>();
 /// ```
-pub struct UpgradeContext {
+/// A route cannot accept a different allocation type during upgrade.
+/// ```compile_fail
+/// use uwebsockets_rs::{http_response::HttpResponse, websocket_behavior::UpgradeContext};
+/// fn wrong(res: HttpResponse, ctx: UpgradeContext<false, String>) {
+///     res.upgrade("key", None, None, ctx, Some(1u8));
+/// }
+/// ```
+pub struct UpgradeContext<const SSL: bool = false, T: 'static = ()> {
+    route: std::marker::PhantomData<*mut T>,
+    pub(crate) response: std::rc::Weak<std::cell::RefCell<crate::http_response::ResponseCallbacks>>,
     pub(crate) context: *mut uws_socket_context_t,
 }
 
 #[cfg(feature = "native-access")]
-impl UpgradeContext {
+impl<const SSL: bool, T> UpgradeContext<SSL, T> {
     pub fn get_context_ptr(&self) -> *mut uws_socket_context_t {
         self.context
     }
@@ -271,16 +277,22 @@ unsafe extern "C" fn upgrade_handler<const SSL: bool, T: 'static>(
             return;
         }
         let user_callbacks = &*(user_data as *const UserCallbacks<SSL, T>);
+        let request = HttpRequest::new(request);
+        let response = HttpResponseStruct::<SSL>::new(response);
+        let context = UpgradeContext {
+            context,
+            route: std::marker::PhantomData,
+            response: std::rc::Rc::downgrade(&response.callbacks),
+        };
         if let Some(upgrade) = user_callbacks.upgrade.as_ref() {
-            let request = HttpRequest::new(request);
-            let response = HttpResponseStruct::<SSL>::new(response);
-            let context = UpgradeContext { context };
-            upgrade(response, request, context);
+            response.dispatch(request, |res, req| upgrade(res, req, context));
+        } else {
+            let _ = HttpResponseStruct::default_upgrade(response, request, context);
         }
     }))
     .is_err()
     {
-        log::error!("[uwebsockets_rs] panic caught in WebSocket upgrade handler");
+        tracing::error!("[uwebsockets_rs] panic caught in WebSocket upgrade handler");
     }
 }
 
@@ -300,7 +312,7 @@ unsafe extern "C" fn open_handler<const SSL: bool, T: 'static>(
     }))
     .is_err()
     {
-        log::error!("[uwebsockets_rs] panic caught in WebSocket open handler");
+        tracing::error!("[uwebsockets_rs] panic caught in WebSocket open handler");
     }
 }
 
@@ -318,7 +330,7 @@ unsafe extern "C" fn message_handler<const SSL: bool, T: 'static>(
         let opcode = match Opcode::try_from(opcode) {
             Ok(op) => op,
             Err(err) => {
-                log::error!("[uwebsockets_rs] {err}");
+                tracing::error!("[uwebsockets_rs] {err}");
                 return;
             }
         };
@@ -331,7 +343,7 @@ unsafe extern "C" fn message_handler<const SSL: bool, T: 'static>(
     }))
     .is_err()
     {
-        log::error!("[uwebsockets_rs] panic caught in WebSocket message handler");
+        tracing::error!("[uwebsockets_rs] panic caught in WebSocket message handler");
     }
 }
 
@@ -358,7 +370,7 @@ unsafe extern "C" fn ping_handler<const SSL: bool, T: 'static>(
     }))
     .is_err()
     {
-        log::error!("[uwebsockets_rs] panic caught in WebSocket ping handler");
+        tracing::error!("[uwebsockets_rs] panic caught in WebSocket ping handler");
     }
 }
 
@@ -385,7 +397,7 @@ unsafe extern "C" fn pong_handler<const SSL: bool, T: 'static>(
     }))
     .is_err()
     {
-        log::error!("[uwebsockets_rs] panic caught in WebSocket pong handler");
+        tracing::error!("[uwebsockets_rs] panic caught in WebSocket pong handler");
     }
 }
 
@@ -405,7 +417,7 @@ unsafe extern "C" fn drain_handler<const SSL: bool, T: 'static>(
     }))
     .is_err()
     {
-        log::error!("[uwebsockets_rs] panic caught in WebSocket drain handler");
+        tracing::error!("[uwebsockets_rs] panic caught in WebSocket drain handler");
     }
 }
 
@@ -417,6 +429,12 @@ unsafe fn run_close_handler<const SSL: bool, T: 'static>(
     callbacks_ptr: *mut c_void,
     socket_user_data_ptr: *mut c_void,
 ) {
+    if !socket_user_data_ptr.is_null() {
+        // SAFETY: upgrade registered exactly one Rc for the route's T.
+        (*socket_user_data_ptr.cast::<crate::websocket::SocketState<T>>())
+            .closed
+            .set(true);
+    }
     if catch_unwind(AssertUnwindSafe(|| {
         if !callbacks_ptr.is_null() {
             let user_callbacks = &*(callbacks_ptr as *const UserCallbacks<SSL, T>);
@@ -428,7 +446,7 @@ unsafe fn run_close_handler<const SSL: bool, T: 'static>(
                     match read_str_from_ptr(message, length) {
                         Ok(msg) => Some(msg),
                         Err(err) => {
-                            log::warn!(
+                            tracing::warn!(
                                 "[uwebsockets_rs] invalid UTF-8 in WebSocket close message: {err}"
                             );
                             None
@@ -441,18 +459,20 @@ unsafe fn run_close_handler<const SSL: bool, T: 'static>(
     }))
     .is_err()
     {
-        log::error!("[uwebsockets_rs] panic caught in WebSocket close handler");
+        tracing::error!("[uwebsockets_rs] panic caught in WebSocket close handler");
     }
 
-    // Reclaim the owned per-socket Box<T> unconditionally after the user close
+    // Reclaim the owned per-socket registration unconditionally after the user close
     // callback has finished (or panicked), ensuring T is dropped exactly once.
     if !socket_user_data_ptr.is_null()
         && catch_unwind(AssertUnwindSafe(|| {
-            drop(Box::from_raw(socket_user_data_ptr as *mut T));
+            drop(std::rc::Rc::from_raw(
+                socket_user_data_ptr.cast::<crate::websocket::SocketState<T>>(),
+            ));
         }))
         .is_err()
     {
-        log::error!("[uwebsockets_rs] panic caught while dropping WebSocket user_data");
+        tracing::error!("[uwebsockets_rs] panic caught while dropping WebSocket user_data");
     }
 }
 
@@ -473,7 +493,7 @@ unsafe extern "C" fn close_handler<const SSL: bool, T: 'static>(
     }))
     .is_err()
     {
-        log::error!("[uwebsockets_rs] panic caught in WebSocket close trampoline");
+        tracing::error!("[uwebsockets_rs] panic caught in WebSocket close trampoline");
     }
 }
 
@@ -503,13 +523,15 @@ unsafe extern "C" fn subscription_handler<const SSL: bool, T: 'static>(
                 }
             }
             Err(err) => {
-                log::warn!("[uwebsockets_rs] invalid UTF-8 in WebSocket subscription topic: {err}");
+                tracing::warn!(
+                    "[uwebsockets_rs] invalid UTF-8 in WebSocket subscription topic: {err}"
+                );
             }
         }
     }))
     .is_err()
     {
-        log::error!("[uwebsockets_rs] panic caught in WebSocket subscription handler");
+        tracing::error!("[uwebsockets_rs] panic caught in WebSocket subscription handler");
     }
 }
 
@@ -629,7 +651,7 @@ mod tests {
 
         let callbacks_ptr = (&callbacks as *const UserCallbacks<false, DropTracker>) as *mut c_void;
         let boxed_user_data =
-            Box::into_raw(Box::new(DropTracker(Arc::clone(&drop_count)))) as *mut c_void;
+            crate::websocket::SocketState::register(Some(DropTracker(Arc::clone(&drop_count))));
         let reason = b"bye";
 
         unsafe {
@@ -653,12 +675,12 @@ mod tests {
         let behavior = empty_behavior::<true, DropTracker>();
 
         let (native, callbacks) = behavior.into();
-        // Close trampoline must always be registered to reclaim per-socket Box<T>.
+        // Close trampoline must always be registered to reclaim per-socket registration.
         assert!(native.close.is_some());
 
         let callbacks_ptr = (&callbacks as *const UserCallbacks<true, DropTracker>) as *mut c_void;
         let boxed_user_data =
-            Box::into_raw(Box::new(DropTracker(Arc::clone(&drop_count)))) as *mut c_void;
+            crate::websocket::SocketState::register(Some(DropTracker(Arc::clone(&drop_count))));
 
         unsafe {
             run_close_handler::<true, DropTracker>(
@@ -686,7 +708,7 @@ mod tests {
         let (_native, callbacks) = behavior.into();
         let callbacks_ptr = (&callbacks as *const UserCallbacks<false, DropTracker>) as *mut c_void;
         let boxed_user_data =
-            Box::into_raw(Box::new(DropTracker(Arc::clone(&drop_count)))) as *mut c_void;
+            crate::websocket::SocketState::register(Some(DropTracker(Arc::clone(&drop_count))));
 
         unsafe {
             run_close_handler::<false, DropTracker>(

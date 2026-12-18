@@ -28,24 +28,34 @@ pub type HeaderEntry<'a> = (Result<&'a str, UwsError>, Result<&'a str, UwsError>
 /// fn assert_sync<T: Sync>() {}
 /// assert_sync::<uwebsockets_rs::http_request::HttpRequest>();
 /// ```
-pub struct HttpRequest {
+/// ```compile_fail
+/// use uwebsockets_rs::{app::App, http_request::HttpRequest};
+/// fn escape(app: &mut App) {
+///     app.get("/", |_, req| { let _: HttpRequest<'static> = req; });
+/// }
+/// ```
+pub struct HttpRequest<'req> {
+    scope: PhantomData<&'req uws_req_t>,
     pub(crate) native: *mut uws_req_t,
 }
 
-impl HttpRequest {
-    pub fn new(native: *mut uws_req_t) -> Self {
-        HttpRequest { native }
+impl HttpRequest<'_> {
+    pub(crate) fn new(native: *mut uws_req_t) -> Self {
+        HttpRequest {
+            native,
+            scope: PhantomData,
+        }
     }
 }
 
 #[cfg(feature = "native-access")]
-impl HttpRequest {
+impl HttpRequest<'_> {
     pub fn get_native(&self) -> *mut uws_req_t {
         self.native
     }
 }
 
-impl HttpRequest {
+impl HttpRequest<'_> {
     pub fn get_full_url(&self) -> Result<&str, UwsError> {
         unsafe { read_str_from(self, self.native, uws_req_get_full_url) }
     }
@@ -147,7 +157,7 @@ impl HttpRequest {
         struct Context<'a, F> {
             callback: F,
             panicked: bool,
-            _marker: PhantomData<&'a HttpRequest>,
+            _marker: PhantomData<&'a HttpRequest<'a>>,
         }
 
         unsafe extern "C" fn header_iterator<'a, F>(
@@ -174,7 +184,7 @@ impl HttpRequest {
             .is_err()
             {
                 ctx.panicked = true;
-                log::error!("[uwebsockets_rs] panic inside HTTP header_iterator callback");
+                tracing::error!("[uwebsockets_rs] panic inside HTTP header_iterator callback");
             }
         }
 

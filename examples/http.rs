@@ -75,7 +75,8 @@ fn body(mut res: HttpResponse, req: HttpRequest) {
         }
 
         if end {
-            let pending_res = PENDING_RESPONSES.with(|pending| pending.borrow_mut().remove(&req_id));
+            let pending_res =
+                PENDING_RESPONSES.with(|pending| pending.borrow_mut().remove(&req_id));
             if let Some(res) = pending_res {
                 res.end(Some("Got it".as_bytes()), true);
             }
@@ -103,8 +104,9 @@ fn async_http_handler(mut res: HttpResponse, _: HttpRequest) {
 
     thread::spawn(move || {
         thread::sleep(Duration::from_secs(1));
-        uws_loop.defer(move || {
-            let pending_res = PENDING_RESPONSES.with(|pending| pending.borrow_mut().remove(&req_id));
+        let _ = uws_loop.defer(move || {
+            let pending_res =
+                PENDING_RESPONSES.with(|pending| pending.borrow_mut().remove(&req_id));
             if let Some(res) = pending_res {
                 println!("Answering");
                 res.end(Some("result".as_bytes()), true);

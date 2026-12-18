@@ -1,9 +1,9 @@
+use std::ffi::{c_char, c_int};
+use std::ptr::null_mut;
 use std::{
     ffi::{c_void, CString},
     pin::Pin,
 };
-use std::ffi::{c_char, c_int};
-use std::ptr::null_mut;
 
 use libuwebsockets_sys::{
     us_listen_socket_t, uws_app_any, uws_app_close, uws_app_connect, uws_app_delete,
@@ -19,7 +19,9 @@ use crate::listen_socket::ListenSocket;
 use crate::us_socket_context_options::{UsSocketContextOptions, UsSocketContextOptionsCRepr};
 use crate::websocket_behavior::WebSocketBehavior;
 
-type RoutesData<const SSL: bool> = Vec<Pin<Box<Box<dyn Fn(HttpResponseStruct<SSL>, HttpRequest)>>>>;
+type ListenHandler = Box<dyn FnOnce(*mut us_listen_socket_t)>;
+type HttpHandler<const SSL: bool> = Box<dyn Fn(HttpResponseStruct<SSL>, HttpRequest)>;
+type RoutesData<const SSL: bool> = Vec<Pin<Box<HttpHandler<SSL>>>>;
 
 struct OwnedWsCallbacks {
     ptr: *mut c_void,
@@ -74,11 +76,14 @@ pub struct Application<const SSL: bool> {
 impl<const SSL: bool> Application<SSL> {
     pub fn new(socket_config: UsSocketContextOptions) -> Result<Self, UwsError> {
         let socket_context_options = UsSocketContextOptionsCRepr::try_from(socket_config)?;
+        // Never silently downgrade a TLS application in a plain-only build.
+        if SSL && !cfg!(feature = "tls") {
+            return Err(UwsError::AppCreationFailed);
+        }
         let native_config = socket_context_options.to_ffi();
 
         let app_ptr = unsafe { uws_create_app(SSL as c_int, native_config) };
-        let failed =
-            app_ptr.is_null() || unsafe { uws_constructor_failed(SSL as c_int, app_ptr) };
+        let failed = app_ptr.is_null() || unsafe { uws_constructor_failed(SSL as c_int, app_ptr) };
         if failed {
             if !app_ptr.is_null() {
                 unsafe { uws_app_destroy(SSL as c_int, app_ptr) };
@@ -90,7 +95,11 @@ impl<const SSL: bool> Application<SSL> {
             routes_data: Vec::new(),
             ws_callbacks_data: Vec::new(),
             _socket_context_options: socket_context_options,
-            native: NativeApp { app_ptr },
+            native: NativeApp {
+                app_ptr,
+                live: std::rc::Rc::new(std::cell::Cell::new(true)),
+                ssl: SSL,
+            },
         })
     }
 
@@ -138,7 +147,7 @@ impl<const SSL: bool> Application<SSL> {
             let handler = self.routes_data.last().unwrap();
 
             let user_data = Pin::as_ref(handler).get_ref();
-            let user_data_ptr: *const Box<dyn Fn(HttpResponseStruct<SSL>, HttpRequest)> = user_data;
+            let user_data_ptr: *const HttpHandler<SSL> = user_data;
 
             registrar(
                 SSL as i32,
@@ -219,12 +228,12 @@ impl<const SSL: bool> Application<SSL> {
     }
 
     pub fn close(&self) {
-        self.native.close::<SSL>();
+        let _ = self.native.close();
     }
 
     /// Returns a lightweight, thread-affine [`NativeApp`] handle for this application.
     pub fn get_native_app(&self) -> NativeApp {
-        self.native
+        self.native.clone()
     }
 
     pub fn listen(
@@ -232,25 +241,64 @@ impl<const SSL: bool> Application<SSL> {
         port: i32,
         handler: Option<impl FnOnce(Option<ListenSocket>) + 'static + Unpin>,
     ) -> &mut Self {
+        self.listen_inner(port, None, handler)
+    }
+
+    pub fn listen_addr(
+        &mut self,
+        addr: std::net::SocketAddr,
+        handler: Option<impl FnOnce(Option<ListenSocket>) + 'static + Unpin>,
+    ) -> &mut Self {
+        let host = CString::new(addr.ip().to_string()).expect("IP display contains no NUL");
+        self.listen_inner(addr.port().into(), Some(host), handler)
+    }
+
+    fn listen_inner(
+        &mut self,
+        port: i32,
+        host: Option<CString>,
+        handler: Option<impl FnOnce(Option<ListenSocket>) + 'static + Unpin>,
+    ) -> &mut Self {
         let user_data = if let Some(handler) = handler {
-            let listen_handler: Box<Box<dyn FnOnce(Option<ListenSocket>)>> =
-                Box::new(Box::new(move |listen_socket: Option<ListenSocket>| {
-                    handler(listen_socket)
-                }));
+            let live = self.native.live.clone();
+            let listen_handler: Box<ListenHandler> = Box::new(Box::new(move |listen_socket_ptr| {
+                handler((!listen_socket_ptr.is_null()).then_some(ListenSocket {
+                    listen_socket_ptr,
+                    live,
+                    ssl: SSL,
+                }))
+            }));
             let user_data_ptr = Box::into_raw(listen_handler);
             user_data_ptr as *mut c_void
         } else {
             null_mut()
         };
 
+        // SAFETY: uWS binds and invokes on_listen synchronously. The host
+        // CString remains alive throughout and the callback consumes its box.
         unsafe {
-            uws_app_listen(
-                SSL as i32,
-                self.native.app_ptr,
-                port,
-                Some(on_listen),
-                user_data,
-            );
+            if let Some(host) = host {
+                let config = uws_app_listen_config_t {
+                    port,
+                    host: host.as_ptr(),
+                    options: 0,
+                };
+                libuwebsockets_sys::uws_app_listen_with_config(
+                    SSL as i32,
+                    self.native.app_ptr,
+                    config,
+                    Some(on_listen),
+                    user_data,
+                );
+            } else {
+                uws_app_listen(
+                    SSL as i32,
+                    self.native.app_ptr,
+                    port,
+                    Some(on_listen),
+                    user_data,
+                );
+            }
         }
         self
     }
@@ -258,6 +306,7 @@ impl<const SSL: bool> Application<SSL> {
 
 impl<const SSL: bool> Drop for Application<SSL> {
     fn drop(&mut self) {
+        self.native.live.set(false);
         if !self.native.app_ptr.is_null() {
             unsafe { uws_app_destroy(SSL as c_int, self.native.app_ptr) };
             self.native.app_ptr = null_mut();
@@ -276,13 +325,13 @@ unsafe extern "C" fn http_handler<const SSL: bool>(
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let req = HttpRequest::new(request);
         let response = HttpResponseStruct::<SSL>::new(response);
-        let user_handler = user_data as *const Box<dyn Fn(HttpResponseStruct<SSL>, HttpRequest)>;
+        let user_handler = user_data as *const HttpHandler<SSL>;
         if let Some(user_handler) = user_handler.as_ref() {
-            user_handler(response, req);
+            response.dispatch(req, user_handler);
         }
     }));
     if result.is_err() {
-        log::error!("[uwebsockets_rs] panic caught in HTTP route handler");
+        tracing::error!("[uwebsockets_rs] panic caught in HTTP route handler");
     }
 }
 
@@ -295,17 +344,12 @@ unsafe extern "C" fn on_listen(
         return;
     }
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let listen_handler =
-            Box::from_raw(user_data as *mut Box<dyn FnOnce(Option<ListenSocket>)>);
-        let listen_socket = if listen_socket_ptr.is_null() {
-            None
-        } else {
-            Some(ListenSocket { listen_socket_ptr })
-        };
-        listen_handler(listen_socket);
+        // SAFETY: listen_inner transfers one boxed callback to this invocation.
+        let handler = Box::from_raw(user_data.cast::<ListenHandler>());
+        handler(listen_socket_ptr);
     }));
     if result.is_err() {
-        log::error!("[uwebsockets_rs] panic caught in listen callback");
+        tracing::error!("[uwebsockets_rs] panic caught in listen callback");
     }
 }
 
@@ -327,8 +371,10 @@ pub type App = Application<false>;
 /// fn assert_sync<T: Sync>() {}
 /// assert_sync::<uwebsockets_rs::app::NativeApp>();
 /// ```
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct NativeApp {
+    live: std::rc::Rc<std::cell::Cell<bool>>,
+    ssl: bool,
     pub(crate) app_ptr: *mut uws_app_t,
 }
 
@@ -336,8 +382,13 @@ impl NativeApp {
     /// Closes the underlying uWebSockets application.
     ///
     /// Must be called on the event-loop thread that owns this application.
-    pub fn close<const SSL: bool>(&self) {
-        unsafe { uws_app_close(SSL as i32, self.app_ptr) }
+    pub fn close(&self) -> Result<(), UwsError> {
+        if !self.live.replace(false) {
+            return Err(UwsError::Closed);
+        }
+        // SAFETY: the owner invalidates all thread-affine aliases before destruction.
+        unsafe { uws_app_close(self.ssl as i32, self.app_ptr) }
+        Ok(())
     }
 }
 
@@ -373,6 +424,12 @@ mod tests {
     }
 
     #[test]
+    fn stale_application_handle_cannot_close_destroyed_app() {
+        let handle = App::new(Default::default()).unwrap().get_native_app();
+        assert!(matches!(handle.close(), Err(UwsError::Closed)));
+    }
+
+    #[test]
     fn app_new_rejects_interior_nul_in_socket_options() {
         let options = UsSocketContextOptions {
             cert_file_name: Some(String::from("bad\0cert.pem")),
@@ -396,10 +453,10 @@ mod tests {
             Some(move |socket: Option<ListenSocket>| {
                 let socket = socket.expect("listening on ephemeral port 0 should succeed");
                 let port = socket
-                    .local_port::<false>()
+                    .local_port()
                     .expect("bound listen socket should report a non-zero port");
                 bound_port_cb.store(usize::from(port), Ordering::SeqCst);
-                socket.close::<false>();
+                socket.close();
             }),
         );
         app.run();

@@ -2,15 +2,31 @@ use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::thread::{self, ThreadId};
 
-use libuwebsockets_sys::{us_loop_t, uws_get_loop, uws_loop_defer};
+use crate::UwsError;
+use libuwebsockets_sys::{uws_rs_v1_defer, uws_rs_v1_loop, uws_rs_v1_release_loop};
+use std::sync::Arc;
 
-#[derive(Clone, Copy, Debug)]
-pub struct UwsLoop {
-    pub(crate) loop_ptr: *mut us_loop_t,
+#[derive(Debug)]
+struct Gate(*mut c_void);
+// SAFETY: native dispatch and teardown share a mutex. The Arc keeps the
+// handle alive for all callers and the native handle permits cross-thread drop.
+unsafe impl Send for Gate {}
+unsafe impl Sync for Gate {}
+impl Drop for Gate {
+    fn drop(&mut self) {
+        // SAFETY: this is the unique last Arc for the native allocation.
+        unsafe { uws_rs_v1_release_loop(self.0) }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct EventLoopHandle {
+    gate: Arc<Gate>,
     owner_thread: ThreadId,
 }
 
-impl UwsLoop {
+pub type UwsLoop = EventLoopHandle;
+impl EventLoopHandle {
     /// Returns the [`ThreadId`] of the thread on which this event loop was obtained.
     pub fn owner_thread(&self) -> ThreadId {
         self.owner_thread
@@ -37,36 +53,38 @@ impl UwsLoop {
     ///     });
     /// }
     /// ```
-    pub fn defer(&self, cb: impl FnOnce() + Send + 'static) {
+    pub fn defer(&self, cb: impl FnOnce() + Send + 'static) -> Result<(), UwsError> {
         let boxed_cb = CallbackWrapper { cb: Box::new(cb) };
         let cb_ptr = Box::into_raw(Box::new(boxed_cb));
 
-        unsafe {
-            uws_loop_defer(
-                self.loop_ptr,
-                Some(loop_defer_callback),
-                cb_ptr as *mut c_void,
-            );
+        // SAFETY: the native queue consumes the box once via run or cancel.
+        let accepted = unsafe {
+            uws_rs_v1_defer(
+                self.gate.0,
+                cb_ptr.cast(),
+                loop_defer_callback,
+                cancel_callback,
+            )
+        };
+        if accepted {
+            Ok(())
+        } else {
+            Err(UwsError::LoopClosed)
         }
     }
 }
 
-#[cfg(feature = "native-access")]
-impl UwsLoop {
-    pub fn get_native(&self) -> *mut us_loop_t {
-        self.loop_ptr
-    }
+unsafe extern "C" fn cancel_callback(state: *mut c_void) {
+    // SAFETY: only called for a queued callback that never ran.
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        drop(unsafe { Box::from_raw(state.cast::<CallbackWrapper>()) })
+    }));
 }
 
-unsafe impl Send for UwsLoop {}
-
-unsafe impl Sync for UwsLoop {}
-
 pub fn get_loop() -> UwsLoop {
-    let loop_ptr = unsafe { uws_get_loop() };
-
     UwsLoop {
-        loop_ptr,
+        // SAFETY: each call transfers one handle to this Arc.
+        gate: Arc::new(Gate(unsafe { uws_rs_v1_loop() })),
         owner_thread: thread::current().id(),
     }
 }
@@ -84,26 +102,20 @@ pub fn get_loop() -> UwsLoop {
 ///     });
 /// }
 /// ```
-pub fn loop_defer(uws_loop: UwsLoop, cb: impl FnOnce() + Send + 'static) {
-    uws_loop.defer(cb);
+pub fn loop_defer(uws_loop: UwsLoop, cb: impl FnOnce() + Send + 'static) -> Result<(), UwsError> {
+    uws_loop.defer(cb)
 }
 
 unsafe extern "C" fn loop_defer_callback(user_data: *mut c_void) {
     if user_data.is_null() {
-        log::error!("uwebsockets_rs: loop_defer_callback invoked with null user_data");
+        tracing::error!("uwebsockets_rs: loop_defer_callback invoked with null user_data");
         return;
     }
 
     let callback_wrapper = Box::from_raw(user_data as *mut CallbackWrapper);
     let callback = callback_wrapper.cb;
-    if let Err(payload) = catch_unwind(AssertUnwindSafe(callback)) {
-        if let Some(msg) = payload.downcast_ref::<&str>() {
-            log::error!("uwebsockets_rs: panic in loop_defer callback: {msg}");
-        } else if let Some(msg) = payload.downcast_ref::<String>() {
-            log::error!("uwebsockets_rs: panic in loop_defer callback: {msg}");
-        } else {
-            log::error!("uwebsockets_rs: panic in loop_defer callback (non-string payload)");
-        }
+    if catch_unwind(AssertUnwindSafe(callback)).is_err() {
+        tracing::error!("uwebsockets_rs: panic in loop_defer callback");
     }
 }
 
@@ -160,12 +172,43 @@ mod tests {
     }
 
     #[test]
+    fn owner_exit_releases_queued_and_racing_callbacks() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let other = barrier.clone();
+        let owner = thread::spawn(move || {
+            tx.send(get_loop()).unwrap();
+            other.wait();
+        });
+        let handle = rx.recv().unwrap();
+        let probe = Arc::new(());
+        let queued = probe.clone();
+        handle.defer(move || drop(queued)).unwrap();
+        barrier.wait();
+        for _ in 0..128 {
+            let item = probe.clone();
+            if handle.defer(move || drop(item)).is_err() {
+                break;
+            }
+        }
+        owner.join().unwrap();
+        assert_eq!(Arc::strong_count(&probe), 1);
+        assert!(matches!(handle.defer(|| {}), Err(UwsError::LoopClosed)));
+    }
+
+    #[test]
+    fn dispatch_after_owner_exit_fails() {
+        let handle = thread::spawn(get_loop).join().unwrap();
+        assert!(matches!(
+            handle.defer(|| panic!("must never run")),
+            Err(UwsError::LoopClosed)
+        ));
+    }
+
+    #[test]
     fn owner_thread_tracks_creating_thread() {
         let current = thread::current().id();
-        let uws_loop = UwsLoop {
-            loop_ptr: null_mut(),
-            owner_thread: current,
-        };
+        let uws_loop = get_loop();
 
         assert_eq!(uws_loop.owner_thread(), current);
         assert!(uws_loop.is_on_loop_thread());

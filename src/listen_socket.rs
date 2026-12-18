@@ -18,21 +18,26 @@ use libuwebsockets_sys::{
 /// fn assert_sync<T: Sync>() {}
 /// assert_sync::<uwebsockets_rs::listen_socket::ListenSocket>();
 /// ```
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub struct ListenSocket {
+    pub(crate) live: std::rc::Rc<std::cell::Cell<bool>>,
+    pub(crate) ssl: bool,
     pub(crate) listen_socket_ptr: *mut us_listen_socket_t,
 }
 
 impl ListenSocket {
     /// Returns the local port this listen socket is bound to, or `None` if the
     /// handle is null or the underlying port query fails.
-    pub fn local_port<const SSL: bool>(&self) -> Option<u16> {
-        if self.listen_socket_ptr.is_null() {
+    pub fn local_port(&self) -> Option<u16> {
+        if !self.live.get() || self.listen_socket_ptr.is_null() {
             return None;
         }
         // `us_listen_socket_t` starts with `struct us_socket_t s` as its first member.
         let port = unsafe {
-            us_socket_local_port(SSL as c_int, self.listen_socket_ptr as *mut us_socket_t)
+            us_socket_local_port(
+                self.ssl as c_int,
+                self.listen_socket_ptr as *mut us_socket_t,
+            )
         };
         if port > 0 {
             u16::try_from(port).ok()
@@ -42,12 +47,12 @@ impl ListenSocket {
     }
 
     /// Closes this listen socket on the owning event-loop thread.
-    pub fn close<const SSL: bool>(self) {
-        if self.listen_socket_ptr.is_null() {
+    pub fn close(self) {
+        if !self.live.get() || self.listen_socket_ptr.is_null() {
             return;
         }
         unsafe {
-            us_listen_socket_close(SSL as c_int, self.listen_socket_ptr);
+            us_listen_socket_close(self.ssl as c_int, self.listen_socket_ptr);
         }
     }
 }
@@ -57,8 +62,4 @@ impl ListenSocket {
     pub fn get_native(&self) -> *mut us_listen_socket_t {
         self.listen_socket_ptr
     }
-}
-
-pub fn listen_socket_close<const SSL: bool>(listen_socket: ListenSocket) {
-    listen_socket.close::<SSL>();
 }

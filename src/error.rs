@@ -14,6 +14,11 @@ pub enum UwsError {
     InteriorNul(NulError),
     /// A thread-affine uWebSockets operation was called from a non-loop thread.
     WrongThread,
+    BorrowConflict,
+    InvalidLength,
+    InvalidUpgrade,
+    LoopClosed,
+    Closed,
     /// A Rust callback invoked across an `extern "C"` boundary panicked.
     CallbackPanicked,
     /// A required HTTP header was missing from the request.
@@ -32,6 +37,11 @@ impl fmt::Display for UwsError {
             Self::NullPointer => write!(f, "unexpected null pointer from uWebSockets"),
             Self::InvalidUtf8(err) => write!(f, "invalid UTF-8 from uWebSockets: {err}"),
             Self::InteriorNul(err) => write!(f, "string contains interior NUL byte: {err}"),
+            Self::BorrowConflict => write!(f, "socket data already borrowed"),
+            Self::InvalidLength => write!(f, "inconsistent HTTP response length"),
+            Self::InvalidUpgrade => write!(f, "invalid WebSocket upgrade context or nonce"),
+            Self::LoopClosed => write!(f, "event loop closed"),
+            Self::Closed => write!(f, "native handle closed"),
             Self::WrongThread => {
                 write!(
                     f,
@@ -57,6 +67,11 @@ impl std::error::Error for UwsError {
             Self::InvalidUtf8(err) => Some(err),
             Self::InteriorNul(err) => Some(err),
             Self::NullPointer
+            | Self::BorrowConflict
+            | Self::InvalidLength
+            | Self::InvalidUpgrade
+            | Self::LoopClosed
+            | Self::Closed
             | Self::WrongThread
             | Self::CallbackPanicked
             | Self::MissingHeader(_)

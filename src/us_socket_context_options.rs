@@ -107,7 +107,8 @@ mod tests {
         assert_eq!(options.ssl_ciphers, None);
         assert_eq!(options.ssl_prefer_low_memory_usage, None);
 
-        let c_repr = UsSocketContextOptionsCRepr::try_from(options).expect("default should convert");
+        let c_repr =
+            UsSocketContextOptionsCRepr::try_from(options).expect("default should convert");
         let ffi = c_repr.to_ffi();
         assert!(ffi.key_file_name.is_null());
         assert!(ffi.cert_file_name.is_null());

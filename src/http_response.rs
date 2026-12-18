@@ -1,16 +1,18 @@
 use std::cell::RefCell;
 use std::ffi::{c_char, c_int, c_void};
 use std::panic::AssertUnwindSafe;
-use std::ptr::{null, null_mut};
+use std::ptr::null;
+#[cfg(test)]
+use std::ptr::null_mut;
 use std::rc::Rc;
 
 use libuwebsockets_sys::{
     uws_res_cork, uws_res_end, uws_res_end_without_body, uws_res_get_remote_address,
     uws_res_get_remote_address_as_text, uws_res_get_write_offset, uws_res_has_responded,
-    uws_res_on_aborted, uws_res_on_data, uws_res_on_writable, uws_res_override_write_offset,
-    uws_res_pause, uws_res_resume, uws_res_t, uws_res_try_end, uws_res_upgrade, uws_res_write,
+    uws_res_on_aborted, uws_res_on_writable, uws_res_override_write_offset, uws_res_pause,
+    uws_res_resume, uws_res_t, uws_res_try_end, uws_res_upgrade, uws_res_write,
     uws_res_write_continue, uws_res_write_header, uws_res_write_header_int, uws_res_write_status,
-    uws_try_end_result_t,
+    uws_rs_v1_on_data, uws_try_end_result_t,
 };
 
 use crate::http_request::HttpRequest;
@@ -32,6 +34,7 @@ pub(crate) struct ResponseCallbacks {
     on_writable: Option<OnWritableHandler>,
     aborted_registered: bool,
     terminated: bool,
+    unread_body: bool,
 }
 
 /// Thread-affine, single-ownership handle to an HTTP response.
@@ -86,10 +89,42 @@ pub struct HttpResponseStruct<const SSL: bool> {
 }
 
 impl<const SSL: bool> HttpResponseStruct<SSL> {
-    pub fn new(native: *mut uws_res_t) -> Self {
+    pub(crate) fn new(native: *mut uws_res_t) -> Self {
         HttpResponseStruct::<SSL> {
             native,
             callbacks: Rc::new(RefCell::new(ResponseCallbacks::default())),
+        }
+    }
+
+    pub(crate) fn dispatch(self, req: HttpRequest<'_>, f: impl FnOnce(Self, HttpRequest<'_>)) {
+        let guard = Self {
+            native: self.native,
+            callbacks: self.callbacks.clone(),
+        };
+        guard.callbacks.borrow_mut().unread_body =
+            req.get_header_bytes("transfer-encoding").is_some()
+                || req
+                    .get_header_bytes("content-length")
+                    .is_some_and(|v| v != b"0");
+        let failed = std::panic::catch_unwind(AssertUnwindSafe(|| f(self, req))).is_err();
+        let pending = {
+            let cb = guard.callbacks.borrow();
+            !cb.terminated && (failed || !cb.aborted_registered)
+        };
+        if pending {
+            guard.write_status("500 Internal Server Error");
+            guard.end(None, true);
+        }
+        if failed {
+            tracing::error!("HTTP handler panicked");
+        }
+    }
+
+    pub fn check_live(&self) -> Result<(), UwsError> {
+        if self.callbacks.borrow().terminated {
+            Err(UwsError::Closed)
+        } else {
+            Ok(())
         }
     }
 
@@ -155,23 +190,30 @@ impl<const SSL: bool> HttpResponseStruct<SSL> {
 }
 
 impl<const SSL: bool> HttpResponseStruct<SSL> {
-    pub fn default_upgrade(
+    pub fn default_upgrade<T: 'static>(
         res: Self,
         req: HttpRequest,
-        context: UpgradeContext,
+        context: UpgradeContext<SSL, T>,
     ) -> Result<(), UwsError> {
         let ws_key = match req.get_header("sec-websocket-key") {
             Some(Ok(key)) => key,
-            Some(Err(err)) => return Err(err),
-            None => return Err(UwsError::MissingHeader("sec-websocket-key")),
+            other => {
+                let err = other
+                    .and_then(Result::err)
+                    .unwrap_or(UwsError::MissingHeader("sec-websocket-key"));
+                res.write_status("400 Bad Request");
+                res.end(None, true);
+                return Err(err);
+            }
         };
-        let ws_protocol = req.get_header("sec-websocket-protocol").and_then(Result::ok);
+        let ws_protocol = req
+            .get_header("sec-websocket-protocol")
+            .and_then(Result::ok);
         let ws_extensions = req
             .get_header("sec-websocket-extensions")
             .and_then(Result::ok);
 
-        res.upgrade(ws_key, ws_protocol, ws_extensions, context, None::<()>);
-        Ok(())
+        res.upgrade(ws_key, ws_protocol, ws_extensions, context, None::<T>)
     }
 }
 
@@ -184,6 +226,9 @@ impl<const SSL: bool> HttpResponseStruct<SSL> {
     where
         F: FnOnce(&mut Self),
     {
+        if self.check_live().is_err() {
+            return;
+        }
         let mut ctx = CorkContext {
             res: self,
             f: Some(handler),
@@ -211,14 +256,20 @@ impl<const SSL: bool> HttpResponseStruct<SSL> {
 
         self.ensure_aborted_registered();
 
-        let user_data = Rc::as_ptr(&self.callbacks) as *mut c_void;
-        unsafe {
-            uws_res_on_data(
+        // SAFETY: the C++ owner consumes this independent strong count even
+        // if registration fails. It releases it when the data handler dies.
+        let state = Rc::into_raw(self.callbacks.clone()) as *mut c_void;
+        let installed = unsafe {
+            uws_rs_v1_on_data(
                 SSL as c_int,
                 self.native,
-                Some(on_data_trampoline),
-                user_data,
-            );
+                on_data_trampoline,
+                state,
+                release_data,
+            )
+        };
+        if !installed {
+            tracing::error!("failed to register HTTP body handler");
         }
     }
 
@@ -262,6 +313,10 @@ impl<const SSL: bool> HttpResponseStruct<SSL> {
     }
 
     pub fn end(mut self, data: Option<&[u8]>, close_connection: bool) {
+        if self.check_live().is_err() {
+            return;
+        }
+        let close_connection = close_connection || self.callbacks.borrow().unread_body;
         unsafe {
             let (data, length) = match data {
                 Some(data) => (data.as_ptr(), data.len()),
@@ -278,12 +333,62 @@ impl<const SSL: bool> HttpResponseStruct<SSL> {
         self.finish_callbacks();
     }
 
+    /// Close an incomplete response without sending a success trailer.
+    pub fn abort(mut self) {
+        if self.check_live().is_ok() {
+            unsafe { libuwebsockets_sys::uws_rs_v1_abort_response(SSL as c_int, self.native) };
+            self.finish_callbacks();
+        }
+    }
+
+    /// Write part of a fixed-length response. Returns the accepted byte count
+    /// and whether the response is complete. Retry only the unaccepted suffix.
+    pub fn write_part(&mut self, data: &[u8], total: u64) -> Result<(usize, bool), UwsError> {
+        self.check_live()?;
+        let offset = self.get_write_offset();
+        if offset
+            .checked_add(data.len() as u64)
+            .is_none_or(|end| end > total)
+        {
+            return Err(UwsError::InvalidLength);
+        }
+        let close = self.callbacks.borrow().unread_body;
+        let result = unsafe {
+            uws_res_try_end(
+                SSL as c_int,
+                self.native,
+                data.as_ptr().cast(),
+                data.len(),
+                total,
+                close,
+            )
+        };
+        if result.has_responded {
+            self.finish_callbacks();
+            return Ok((data.len(), true));
+        }
+        let count = self
+            .get_write_offset()
+            .checked_sub(offset)
+            .filter(|n| *n <= data.len() as u64)
+            .ok_or(UwsError::InvalidLength)?;
+        Ok((count as usize, false))
+    }
+
     pub fn try_end(
         mut self,
         data: Option<&[u8]>,
         total_size: u64,
         close_connection: bool,
     ) -> TryEndResult<SSL> {
+        if self.check_live().is_err() {
+            return TryEndResult {
+                ok: false,
+                has_responded: true,
+                res: None,
+            };
+        }
+        let close_connection = close_connection || self.callbacks.borrow().unread_body;
         let result: uws_try_end_result_t = unsafe {
             let (data, length) = match data {
                 Some(data) => (data.as_ptr(), data.len()),
@@ -316,24 +421,39 @@ impl<const SSL: bool> HttpResponseStruct<SSL> {
     }
 
     pub fn pause(&self) {
+        if self.check_live().is_err() {
+            return;
+        }
         unsafe { uws_res_pause(SSL as c_int, self.native) }
     }
 
     pub fn resume(&self) {
+        if self.check_live().is_err() {
+            return;
+        }
         unsafe { uws_res_resume(SSL as c_int, self.native) }
     }
 
     pub fn write(&self, data: &[u8]) -> bool {
+        if self.check_live().is_err() {
+            return false;
+        }
         let data_len = data.len();
         let data_ptr = data.as_ptr() as *const c_char;
         unsafe { uws_res_write(SSL as c_int, self.native, data_ptr, data_len) }
     }
 
     pub fn write_continue(&self) {
+        if self.check_live().is_err() {
+            return;
+        }
         unsafe { uws_res_write_continue(SSL as c_int, self.native) }
     }
 
     pub fn write_status(&self, status: &str) {
+        if self.check_live().is_err() {
+            return;
+        }
         let len = status.len();
         let status_ptr = status.as_ptr() as *const c_char;
         unsafe {
@@ -342,6 +462,13 @@ impl<const SSL: bool> HttpResponseStruct<SSL> {
     }
 
     pub fn write_header(&self, key: &str, value: &str) {
+        self.write_header_bytes(key, value.as_bytes());
+    }
+
+    pub fn write_header_bytes(&self, key: &str, value: &[u8]) {
+        if self.check_live().is_err() {
+            return;
+        }
         let key_len = key.len();
         let key_ptr = key.as_ptr() as *const c_char;
         let value_len = value.len();
@@ -359,6 +486,9 @@ impl<const SSL: bool> HttpResponseStruct<SSL> {
     }
 
     pub fn write_header_int(&self, key: &str, value: u64) {
+        if self.check_live().is_err() {
+            return;
+        }
         let key_len = key.len();
         let key_ptr = key.as_ptr() as *const c_char;
         unsafe {
@@ -367,6 +497,10 @@ impl<const SSL: bool> HttpResponseStruct<SSL> {
     }
 
     pub fn end_without_body(mut self, close_connection: bool) {
+        if self.check_live().is_err() {
+            return;
+        }
+        let close_connection = close_connection || self.callbacks.borrow().unread_body;
         unsafe {
             uws_res_end_without_body(SSL as c_int, self.native, close_connection);
         }
@@ -374,36 +508,51 @@ impl<const SSL: bool> HttpResponseStruct<SSL> {
     }
 
     pub fn get_write_offset(&self) -> u64 {
+        if self.check_live().is_err() {
+            return 0;
+        }
         unsafe { uws_res_get_write_offset(SSL as c_int, self.native) }
     }
 
     pub fn override_write_offset(&self, offset: u64) {
+        if self.check_live().is_err() {
+            return;
+        }
         unsafe {
             uws_res_override_write_offset(SSL as c_int, self.native, offset);
         }
     }
 
     pub fn has_responded(&self) -> bool {
+        if self.check_live().is_err() {
+            return true;
+        }
         unsafe { uws_res_has_responded(SSL as c_int, self.native) }
     }
 
-    pub fn get_remote_address(&self) -> &[u8] {
+    pub fn get_remote_address(&self) -> Vec<u8> {
+        if self.check_live().is_err() {
+            return Vec::new();
+        }
         unsafe {
             read_bytes_from_with_ssl::<SSL, _, uws_res_t>(
                 self,
                 self.native,
                 uws_res_get_remote_address,
             )
+            .to_vec()
         }
     }
 
-    pub fn get_remote_address_as_text(&self) -> Result<&str, UwsError> {
+    pub fn get_remote_address_as_text(&self) -> Result<String, UwsError> {
+        self.check_live()?;
         unsafe {
             read_str_from_with_ssl::<SSL, _, uws_res_t>(
                 self,
                 self.native,
                 uws_res_get_remote_address_as_text,
             )
+            .map(str::to_owned)
         }
     }
 
@@ -414,18 +563,26 @@ impl<const SSL: bool> HttpResponseStruct<SSL> {
     /// uWebSockets' per-socket `void *` slot; `T` must match the `T` type
     /// parameter of the [`crate::websocket_behavior::WebSocketBehavior`]
     /// registered on this route so that `close_handler` reclaims it with the
-    /// matching type. Passing `None::<()>` is compatible with any route type.
+    /// matching type. The context fixes T even when no data is supplied.
     pub fn upgrade<T: 'static>(
         mut self,
         ws_key: &str,
         ws_protocol: Option<&str>,
         ws_extensions: Option<&str>,
-        context: UpgradeContext,
+        context: UpgradeContext<SSL, T>,
         user_data: Option<T>,
-    ) {
-        let user_data = user_data
-            .map(|data| Box::into_raw(Box::new(data)) as *mut c_void)
-            .unwrap_or(null_mut());
+    ) -> Result<(), UwsError> {
+        self.check_live()?;
+        // A Weak reference retains the allocation identity across native address reuse.
+        if context.context.is_null()
+            || !context.response.ptr_eq(&Rc::downgrade(&self.callbacks))
+            || !valid_websocket_key(ws_key)
+        {
+            self.write_status("400 Bad Request");
+            self.end(None, true);
+            return Err(UwsError::InvalidUpgrade);
+        }
+        let user_data = crate::websocket::SocketState::register(user_data);
 
         let protocol_ptr = ws_protocol.map(|ext| ext.as_ptr()).unwrap_or(null());
         let protocol_len = ws_protocol.map(|ext| ext.len()).unwrap_or(0);
@@ -448,7 +605,14 @@ impl<const SSL: bool> HttpResponseStruct<SSL> {
             );
         }
         self.finish_callbacks();
+        Ok(())
     }
+}
+
+/// A WebSocket handshake nonce must decode to exactly 16 bytes.
+pub fn valid_websocket_key(key: &str) -> bool {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.decode_slice(key, &mut [0; 16]) == Ok(16)
 }
 
 struct CorkContext<'a, const SSL: bool, F> {
@@ -475,7 +639,7 @@ unsafe extern "C" fn on_abort_trampoline(_res: *mut uws_res_t, user_data: *mut c
 
         if let Some(handler) = on_aborted {
             if std::panic::catch_unwind(AssertUnwindSafe(handler)).is_err() {
-                log::error!("[uwebsockets_rs] panic caught in HTTP on_aborted callback");
+                tracing::error!("[uwebsockets_rs] panic caught in HTTP on_aborted callback");
             }
         }
         drop(on_data);
@@ -483,8 +647,15 @@ unsafe extern "C" fn on_abort_trampoline(_res: *mut uws_res_t, user_data: *mut c
     }))
     .is_err()
     {
-        log::error!("[uwebsockets_rs] panic caught in HTTP on_aborted trampoline");
+        tracing::error!("[uwebsockets_rs] panic caught in HTTP on_aborted trampoline");
     }
+}
+
+unsafe extern "C" fn release_data(state: *mut c_void) {
+    let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: unique_ptr invokes this once for the Rc transferred by on_data.
+        drop(unsafe { Rc::from_raw(state.cast::<RefCell<ResponseCallbacks>>()) });
+    }));
 }
 
 unsafe extern "C" fn on_data_trampoline(
@@ -507,6 +678,9 @@ unsafe extern "C" fn on_data_trampoline(
             if cb.terminated {
                 return;
             }
+            if is_end {
+                cb.unread_body = false;
+            }
             cb.on_data.take()
         };
 
@@ -518,7 +692,7 @@ unsafe extern "C" fn on_data_trampoline(
             .is_err();
 
             if panicked {
-                log::error!("[uwebsockets_rs] panic caught in HTTP on_data callback");
+                tracing::error!("[uwebsockets_rs] panic caught in HTTP on_data callback");
             }
 
             if !is_end && !panicked {
@@ -531,7 +705,7 @@ unsafe extern "C" fn on_data_trampoline(
     }))
     .is_err()
     {
-        log::error!("[uwebsockets_rs] panic caught in HTTP on_data trampoline");
+        tracing::error!("[uwebsockets_rs] panic caught in HTTP on_data trampoline");
     }
 }
 
@@ -569,13 +743,13 @@ unsafe extern "C" fn on_writable_trampoline(
                 keep_going
             }
             Err(_) => {
-                log::error!("[uwebsockets_rs] panic caught in HTTP on_writable callback");
+                tracing::error!("[uwebsockets_rs] panic caught in HTTP on_writable callback");
                 false
             }
         }
     }))
     .unwrap_or_else(|_| {
-        log::error!("[uwebsockets_rs] panic caught in HTTP on_writable trampoline");
+        tracing::error!("[uwebsockets_rs] panic caught in HTTP on_writable trampoline");
         false
     })
 }
@@ -597,7 +771,7 @@ unsafe extern "C" fn on_cork_trampoline<const SSL: bool, F>(
     }))
     .is_err()
     {
-        log::error!("[uwebsockets_rs] panic caught in HTTP cork callback");
+        tracing::error!("[uwebsockets_rs] panic caught in HTTP cork callback");
     }
 }
 
@@ -773,10 +947,11 @@ mod tests {
         {
             let received = Rc::clone(&received);
             let d = DropCounter(Arc::clone(&data_drops));
-            res.callbacks.borrow_mut().on_data = Some(Box::new(move |chunk: &[u8], is_end: bool| {
-                let _ = &d;
-                received.borrow_mut().push((chunk.to_vec(), is_end));
-            }));
+            res.callbacks.borrow_mut().on_data =
+                Some(Box::new(move |chunk: &[u8], is_end: bool| {
+                    let _ = &d;
+                    received.borrow_mut().push((chunk.to_vec(), is_end));
+                }));
         }
 
         let user_data = Rc::as_ptr(&res.callbacks) as *mut c_void;
@@ -871,10 +1046,11 @@ mod tests {
         {
             let received = Rc::clone(&received);
             let d = DropCounter(Arc::clone(&data_drops));
-            res.callbacks.borrow_mut().on_data = Some(Box::new(move |chunk: &[u8], is_end: bool| {
-                let _ = &d;
-                received.borrow_mut().push((chunk.to_vec(), is_end));
-            }));
+            res.callbacks.borrow_mut().on_data =
+                Some(Box::new(move |chunk: &[u8], is_end: bool| {
+                    let _ = &d;
+                    received.borrow_mut().push((chunk.to_vec(), is_end));
+                }));
         }
 
         // Mirrors `on_data` calling `ensure_aborted_registered` without any
