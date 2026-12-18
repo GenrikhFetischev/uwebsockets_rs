@@ -84,7 +84,7 @@ pub(crate) unsafe fn read_buf_from_ptr<'a>(ptr: *const c_char, len: usize) -> &'
     if ptr.is_null() || len == 0 {
         return &[];
     }
-    from_raw_parts(ptr as *const u8, len)
+    from_raw_parts(ptr.cast(), len)
 }
 
 /// Reads a UTF-8 string slice from a raw C pointer and length.
