@@ -10,6 +10,14 @@ handle errors returned by defer. See [HTTP](examples/http.rs) and [WebSocket](ex
 Use matching 0.1.0 bindings. To build without TLS disable defaults and enable
 `vendored`. Raw native access requires `native-access`.
 
+## Local checks
+
+Check out uwebsockets_rs and libuwebsockets-sys in sibling directories.
+Initialize the native submodules in libuwebsockets-sys. Cargo uses relative
+paths to the sibling crates, so local edits are visible immediately.
+Run `cargo test` from this directory or `cargo test --workspace --locked`
+from the parent workspace. Cargo removes the sibling paths when packaging.
+
 ## Usage
 
 Add `uwebsockets_rs` to your `Cargo.toml`:

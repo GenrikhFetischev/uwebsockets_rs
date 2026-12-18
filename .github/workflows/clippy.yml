@@ -4,10 +4,14 @@ jobs:
   clippy_check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v1
+      - uses: actions/checkout@v4
         with:
-          submodules: 'recursive'
-          fetch-depth: 1
+          path: uwebsockets_rs
+      - uses: actions/checkout@v4
+        with:
+          repository: GenrikhFetischev/libuwebsockets-sys
+          path: libuwebsockets-sys
+          submodules: recursive
       - run: rustup component add clippy
       - run: |
           sudo apt-get --assume-yes install libclang-dev
@@ -19,7 +23,7 @@ jobs:
           sudo apt-get --assume-yes install pkg-config
           sudo apt-get --assume-yes install git
 
-      - uses: actions-rs/clippy-check@v1
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          args: --release -- -D warnings
+      - run: cargo clippy --release --all-targets -- -D warnings
+        working-directory: uwebsockets_rs
+      - run: cargo test
+        working-directory: uwebsockets_rs

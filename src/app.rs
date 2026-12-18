@@ -19,6 +19,49 @@ use crate::listen_socket::ListenSocket;
 use crate::us_socket_context_options::{UsSocketContextOptions, UsSocketContextOptionsCRepr};
 use crate::websocket_behavior::WebSocketBehavior;
 
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
+
+/// One server's connection counters, including idle and upgraded sockets.
+#[derive(Default)]
+pub struct ConnectionStats {
+    active: AtomicUsize,
+    rejected: AtomicUsize,
+}
+impl ConnectionStats {
+    pub fn active(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+    pub fn rejected(&self) -> usize {
+        self.rejected.load(Ordering::Relaxed)
+    }
+    fn closed(&self) {
+        self.active.fetch_sub(1, Ordering::Release);
+    }
+}
+struct ConnectionLimit {
+    max: usize,
+    stats: Arc<ConnectionStats>,
+}
+
+unsafe extern "C" fn count_connection<const SSL: bool>(
+    res: *mut uws_res_t,
+    delta: c_int,
+    data: *mut c_void,
+) {
+    // The box is held through app destruction. Closing an excess socket
+    // calls this handler recursively with -1, balancing the increment.
+    let limit = unsafe { &*data.cast::<ConnectionLimit>() };
+    if delta < 0 {
+        limit.stats.closed();
+    } else if limit.stats.active.fetch_add(1, Ordering::Relaxed) >= limit.max {
+        limit.stats.rejected.fetch_add(1, Ordering::Relaxed);
+        unsafe { libuwebsockets_sys::uws_rs_v1_abort_response(SSL as c_int, res) };
+    }
+}
+
 type ListenHandler = Box<dyn FnOnce(*mut us_listen_socket_t)>;
 type HttpHandler<const SSL: bool> = Box<dyn Fn(HttpResponseStruct<SSL>, HttpRequest)>;
 type RoutesData<const SSL: bool> = Vec<Pin<Box<HttpHandler<SSL>>>>;
@@ -70,6 +113,7 @@ pub struct Application<const SSL: bool> {
     routes_data: RoutesData<SSL>,
     ws_callbacks_data: Vec<OwnedWsCallbacks>,
     _socket_context_options: UsSocketContextOptionsCRepr,
+    limit: Option<Box<ConnectionLimit>>,
     native: NativeApp,
 }
 
@@ -95,6 +139,7 @@ impl<const SSL: bool> Application<SSL> {
             routes_data: Vec::new(),
             ws_callbacks_data: Vec::new(),
             _socket_context_options: socket_context_options,
+            limit: None,
             native: NativeApp {
                 app_ptr,
                 live: std::rc::Rc::new(std::cell::Cell::new(true)),
@@ -103,12 +148,50 @@ impl<const SSL: bool> Application<SSL> {
         })
     }
 
+    /// Configure exactly once before registering routes or listening.
+    pub fn limit_connections(&mut self, max: usize, stats: Arc<ConnectionStats>) {
+        assert!(
+            self.limit.is_none()
+                && self.ws_callbacks_data.is_empty()
+                && self.routes_data.is_empty()
+        );
+        let mut limit = Box::new(ConnectionLimit { max, stats });
+        let ptr = std::ptr::from_mut(limit.as_mut()).cast();
+        self.limit = Some(limit);
+        unsafe {
+            libuwebsockets_sys::uws_filter(
+                SSL as c_int,
+                self.native.app_ptr,
+                Some(count_connection::<SSL>),
+                ptr,
+            )
+        }
+    }
+
     pub fn ws<T: 'static>(
         &mut self,
         pattern: &str,
-        websocket_behavior: WebSocketBehavior<SSL, T>,
+        mut websocket_behavior: WebSocketBehavior<SSL, T>,
     ) -> &mut Self {
         let pattern_c = CString::new(pattern).expect("route pattern contains interior NUL byte");
+        // Upgrade adopts the HTTP socket, bypassing the HTTP close filter.
+        if let Some(limit) = &self.limit {
+            let stats = limit.stats.clone();
+            let close = websocket_behavior.close.take();
+            websocket_behavior.close = Some(Box::new(move |ws, code, reason| {
+                // Publish capacity only after teardown observers have run, even on panic.
+                struct OnClose<'a>(&'a ConnectionStats);
+                impl Drop for OnClose<'_> {
+                    fn drop(&mut self) {
+                        self.0.closed();
+                    }
+                }
+                let _closed = OnClose(&stats);
+                if let Some(handler) = &close {
+                    handler(ws, code, reason);
+                }
+            }));
+        }
         let (behavior, user_callbacks) = websocket_behavior.into();
         let owned = OwnedWsCallbacks::new(user_callbacks);
         let user_callbacks_ptr = owned.as_ptr();
