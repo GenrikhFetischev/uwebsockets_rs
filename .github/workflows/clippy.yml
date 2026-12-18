@@ -5,15 +5,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          path: uwebsockets_rs
-      - uses: actions/checkout@v4
-        with:
-          repository: GenrikhFetischev/libuwebsockets-sys
-          path: libuwebsockets-sys
-          submodules: recursive
       - run: rustup component add clippy
       - run: |
+          sudo apt-get update
           sudo apt-get --assume-yes install libclang-dev
           sudo apt-get --assume-yes install openssl
           sudo apt-get --assume-yes install libssl-dev
@@ -23,7 +17,5 @@ jobs:
           sudo apt-get --assume-yes install pkg-config
           sudo apt-get --assume-yes install git
 
-      - run: cargo clippy --release --all-targets -- -D warnings
-        working-directory: uwebsockets_rs
-      - run: cargo test
-        working-directory: uwebsockets_rs
+      - run: cargo clippy --locked --release --all-targets -- -D warnings
+      - run: cargo test --locked

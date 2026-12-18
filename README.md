@@ -1,6 +1,6 @@
 # Rust wrapper for [uWebSockets](https://github.com/uNetworking/uWebSockets)
 
-## Migration to 0.1.0 (local candidate)
+## Migration to 0.1.0
 
 Borrow HttpRequest only inside its callback. Copy any values needed later.
 Socket callbacks receive a mutable borrow. Use ws.handle() to retain a
@@ -12,11 +12,8 @@ Use matching 0.1.0 bindings. To build without TLS disable defaults and enable
 
 ## Local checks
 
-Check out uwebsockets_rs and libuwebsockets-sys in sibling directories.
-Initialize the native submodules in libuwebsockets-sys. Cargo uses relative
-paths to the sibling crates, so local edits are visible immediately.
-Run `cargo test` from this directory or `cargo test --workspace --locked`
-from the parent workspace. Cargo removes the sibling paths when packaging.
+Run `cargo test --locked` from this repository. Cargo downloads libuwebsockets-sys 0.1.0
+from crates.io. No sibling checkout is required.
 
 ## Usage
 
