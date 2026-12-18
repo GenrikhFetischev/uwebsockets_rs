@@ -144,16 +144,16 @@ pub struct WebSocketBehavior<const SSL: bool, T: 'static = ()> {
 
 pub type WsUpgradeHandler<const SSL: bool, T = ()> =
     Box<dyn Fn(HttpResponseStruct<SSL>, HttpRequest, UpgradeContext<SSL, T>)>;
-pub type WsOpenHandler<const SSL: bool, T = ()> = Box<dyn Fn(WebSocketStruct<SSL, T>)>;
+pub type WsOpenHandler<const SSL: bool, T = ()> = Box<dyn Fn(&mut WebSocketStruct<SSL, T>)>;
 pub type WsMessageHandler<const SSL: bool, T = ()> =
-    Box<dyn Fn(WebSocketStruct<SSL, T>, &[u8], Opcode)>;
+    Box<dyn Fn(&mut WebSocketStruct<SSL, T>, &[u8], Opcode)>;
 pub type WsPingPongHandler<const SSL: bool, T = ()> =
-    Box<dyn Fn(WebSocketStruct<SSL, T>, Option<&[u8]>)>;
+    Box<dyn Fn(&mut WebSocketStruct<SSL, T>, Option<&[u8]>)>;
 pub type WsCloseHandler<const SSL: bool, T = ()> =
-    Box<dyn Fn(WebSocketStruct<SSL, T>, i32, Option<&str>)>;
+    Box<dyn Fn(&mut WebSocketStruct<SSL, T>, i32, Option<&str>)>;
 pub type WsSubscriptionHandler<const SSL: bool, T = ()> =
-    Box<dyn Fn(WebSocketStruct<SSL, T>, &str, i32, i32)>;
-pub type WsDrainHandler<const SSL: bool, T = ()> = Box<dyn Fn(WebSocketStruct<SSL, T>)>;
+    Box<dyn Fn(&mut WebSocketStruct<SSL, T>, &str, i32, i32)>;
+pub type WsDrainHandler<const SSL: bool, T = ()> = Box<dyn Fn(&mut WebSocketStruct<SSL, T>)>;
 
 pub struct UserCallbacks<const SSL: bool, T: 'static = ()> {
     pub upgrade: Option<WsUpgradeHandler<SSL, T>>,
@@ -304,10 +304,10 @@ unsafe extern "C" fn open_handler<const SSL: bool, T: 'static>(
         if user_data.is_null() {
             return;
         }
-        let ws = WebSocketStruct::<SSL, T>::new(ws);
+        let mut ws = WebSocketStruct::<SSL, T>::new(ws);
         let user_callbacks = &*(user_data as *const UserCallbacks<SSL, T>);
         if let Some(user_handler) = user_callbacks.open.as_ref() {
-            user_handler(ws);
+            user_handler(&mut ws);
         }
     }))
     .is_err()
@@ -334,11 +334,11 @@ unsafe extern "C" fn message_handler<const SSL: bool, T: 'static>(
                 return;
             }
         };
-        let ws = WebSocketStruct::<SSL, T>::new(ws);
+        let mut ws = WebSocketStruct::<SSL, T>::new(ws);
         let user_callbacks = &*(user_data as *const UserCallbacks<SSL, T>);
         let message = read_buf_from_ptr(message, length);
         if let Some(user_handler) = user_callbacks.message.as_ref() {
-            user_handler(ws, message, opcode);
+            user_handler(&mut ws, message, opcode);
         }
     }))
     .is_err()
@@ -357,7 +357,7 @@ unsafe extern "C" fn ping_handler<const SSL: bool, T: 'static>(
         if user_data.is_null() {
             return;
         }
-        let ws = WebSocketStruct::<SSL, T>::new(ws);
+        let mut ws = WebSocketStruct::<SSL, T>::new(ws);
         let user_callbacks = &*(user_data as *const UserCallbacks<SSL, T>);
         let message = if message.is_null() {
             None
@@ -365,7 +365,7 @@ unsafe extern "C" fn ping_handler<const SSL: bool, T: 'static>(
             Some(read_buf_from_ptr(message, length))
         };
         if let Some(user_handler) = user_callbacks.ping.as_ref() {
-            user_handler(ws, message);
+            user_handler(&mut ws, message);
         }
     }))
     .is_err()
@@ -384,7 +384,7 @@ unsafe extern "C" fn pong_handler<const SSL: bool, T: 'static>(
         if user_data.is_null() {
             return;
         }
-        let ws = WebSocketStruct::<SSL, T>::new(ws);
+        let mut ws = WebSocketStruct::<SSL, T>::new(ws);
         let user_callbacks = &*(user_data as *const UserCallbacks<SSL, T>);
         let message = if message.is_null() {
             None
@@ -392,7 +392,7 @@ unsafe extern "C" fn pong_handler<const SSL: bool, T: 'static>(
             Some(read_buf_from_ptr(message, length))
         };
         if let Some(user_handler) = user_callbacks.pong.as_ref() {
-            user_handler(ws, message);
+            user_handler(&mut ws, message);
         }
     }))
     .is_err()
@@ -409,10 +409,10 @@ unsafe extern "C" fn drain_handler<const SSL: bool, T: 'static>(
         if user_data.is_null() {
             return;
         }
-        let ws = WebSocketStruct::<SSL, T>::new(ws);
+        let mut ws = WebSocketStruct::<SSL, T>::new(ws);
         let user_callbacks = &*(user_data as *const UserCallbacks<SSL, T>);
         if let Some(user_handler) = user_callbacks.drain.as_ref() {
-            user_handler(ws);
+            user_handler(&mut ws);
         }
     }))
     .is_err()
@@ -439,7 +439,7 @@ unsafe fn run_close_handler<const SSL: bool, T: 'static>(
         if !callbacks_ptr.is_null() {
             let user_callbacks = &*(callbacks_ptr as *const UserCallbacks<SSL, T>);
             if let Some(user_handler) = user_callbacks.close.as_ref() {
-                let ws = WebSocketStruct::<SSL, T>::new(ws);
+                let mut ws = WebSocketStruct::<SSL, T>::new(ws);
                 let message = if message.is_null() {
                     None
                 } else {
@@ -453,7 +453,7 @@ unsafe fn run_close_handler<const SSL: bool, T: 'static>(
                         }
                     }
                 };
-                user_handler(ws, code, message);
+                user_handler(&mut ws, code, message);
             }
         }
     }))
@@ -509,13 +509,13 @@ unsafe extern "C" fn subscription_handler<const SSL: bool, T: 'static>(
         if user_data.is_null() {
             return;
         }
-        let ws = WebSocketStruct::<SSL, T>::new(ws);
+        let mut ws = WebSocketStruct::<SSL, T>::new(ws);
         let user_callbacks = &*(user_data as *const UserCallbacks<SSL, T>);
         match read_str_from_ptr(topic_name, topic_name_length) {
             Ok(topic_name) => {
                 if let Some(user_handler) = user_callbacks.subscription.as_ref() {
                     user_handler(
-                        ws,
+                        &mut ws,
                         topic_name,
                         new_number_of_subscriber,
                         old_number_of_subscriber,

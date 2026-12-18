@@ -3,7 +3,8 @@
 ## Migration to 0.1.0 (local candidate)
 
 Borrow HttpRequest only inside its callback. Copy any values needed later.
-Use with_user_data and with_user_data_mut for scoped socket access, and pass
+Socket callbacks receive a mutable borrow. Use ws.handle() to retain a
+loop-local handle beyond the callback. Use with_user_data and with_user_data_mut for scoped socket access, and pass
 the typed UpgradeContext from the same route. Clone the EventLoopHandle and
 handle errors returned by defer. See [HTTP](examples/http.rs) and [WebSocket](examples/ws.rs).
 Use matching 0.1.0 bindings. To build without TLS disable defaults and enable

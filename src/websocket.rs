@@ -79,6 +79,18 @@ impl<const SSL: bool, T: 'static> WebSocketStruct<SSL, T> {
         Self { native, state }
     }
 
+    /// Retain an independently owned, loop-local handle from a callback borrow.
+    /// All handles share close invalidation and user-data borrow checks.
+    pub fn handle(&self) -> Result<Self, UwsError> {
+        if !self.live() {
+            return Err(UwsError::Closed);
+        }
+        Ok(Self {
+            native: self.native,
+            state: self.state.clone(),
+        })
+    }
+
     fn live(&self) -> bool {
         self.state.upgrade().is_some_and(|s| !s.closed.get())
     }
