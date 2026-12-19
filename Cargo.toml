@@ -30,7 +30,7 @@ native-access = []
 
 [dependencies]
 base64 = "0.22"
-libuwebsockets-sys = { version = "0.2.1", git = "https://github.com/GenrikhFetischev/libuwebsockets-sys", rev = "576c2a691f29a914afb7d5dd09026e30b27526c6", default-features = false }
+libuwebsockets-sys = { version = "0.2.1", default-features = false }
 tracing = "0.1"
 
 

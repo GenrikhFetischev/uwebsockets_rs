@@ -188,7 +188,8 @@ dependencies = [
 [[package]]
 name = "libuwebsockets-sys"
 version = "0.2.1"
-source = "git+https://github.com/GenrikhFetischev/libuwebsockets-sys?rev=576c2a691f29a914afb7d5dd09026e30b27526c6#576c2a691f29a914afb7d5dd09026e30b27526c6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2871087b2e0f2d0f10f89547cf805ccb629248c5a66fdca128698f22e1a89f85"
 dependencies = [
  "bindgen 0.69.5",
  "cc",
