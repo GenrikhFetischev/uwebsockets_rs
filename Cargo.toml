@@ -1,6 +1,6 @@
 [package]
 name = "uwebsockets_rs"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 authors = ["Genrikh Fetishchev <genrikhfetischev@gmail.com>"]
 description = "Rust wrapper for the uWebSockets"
@@ -21,12 +21,16 @@ path = "examples/ws.rs"
 default = ["tls", "vendored"]
 tls = ["libuwebsockets-sys/tls"]
 vendored = ["libuwebsockets-sys/vendored"]
+bundled = ["bundled-libuv", "bundled-zlib", "bundled-openssl"]
+bundled-libuv = ["vendored", "libuwebsockets-sys/bundled-libuv"]
+bundled-zlib = ["vendored", "libuwebsockets-sys/bundled-zlib"]
+bundled-openssl = ["vendored", "tls", "libuwebsockets-sys/bundled-openssl"]
 native-access = []
 
 
 [dependencies]
 base64 = "0.22"
-libuwebsockets-sys = { version = "0.2.0", default-features = false }
+libuwebsockets-sys = { version = "0.2.1", default-features = false }
 tracing = "0.1"
 
 

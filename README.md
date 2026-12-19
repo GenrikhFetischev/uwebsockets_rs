@@ -20,8 +20,7 @@ Use matching 0.1.0 bindings. To build without TLS disable defaults and enable
 
 ## Local checks
 
-Run `cargo test --locked` in a standalone checkout to test against the published
-dependencies. The parent workspace uses local overrides for coordinated changes.
+Run `cargo test --locked` to test the dependency revisions in Cargo.lock.
 
 ## Usage
 
@@ -31,6 +30,22 @@ Add `uwebsockets_rs` to your `Cargo.toml`:
 [dependencies]
 uwebsockets_rs = "0.2.0"
 ```
+
+## Building without system libuv, zlib or OpenSSL
+
+```toml
+[dependencies]
+uwebsockets_rs = { version = "0.2.1", features = ["bundled"] }
+```
+
+`bundled` builds all three libraries from source and enables TLS. You still
+need C11 and C++17 compilers, libclang, Perl and Make. To bundle individual
+libraries, select `bundled-libuv`, `bundled-zlib` or `bundled-openssl`.
+Each enables `vendored`, and `bundled-openssl` also enables `tls`. For a
+plain HTTP build, disable default features and select `bundled-libuv` and
+`bundled-zlib`. The default build uses system libraries.
+
+## Default build
 
 Native library compilation and linking (`libuv`, `openssl`, `zlib`, and the C++ standard library) are handled automatically by [`libuwebsockets-sys`](https://github.com/GenrikhFetischev/libuwebsockets-sys) — no custom `build.rs` is required in downstream crates.
 

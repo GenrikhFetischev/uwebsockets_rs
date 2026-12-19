@@ -19,3 +19,4 @@ jobs:
 
       - run: cargo clippy --locked --release --all-targets -- -D warnings
       - run: cargo test --locked
+      - run: PKG_CONFIG=false cargo test --locked --features bundled
