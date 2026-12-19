@@ -1,5 +1,7 @@
 # Rust wrapper for [uWebSockets](https://github.com/uNetworking/uWebSockets)
 
+[uWS Rust guide](https://genrikhfetischev.github.io/async_uws/) · [Callback tutorial](https://genrikhfetischev.github.io/async_uws/sync.html) · [Build options](https://genrikhfetischev.github.io/async_uws/native.html) · [API reference](https://docs.rs/uwebsockets_rs/0.2.0/)
+
 ## Migration to 0.2.0
 
 Upgrade both wrappers and any direct `libuwebsockets-sys` dependency to
@@ -18,10 +20,8 @@ Use matching 0.1.0 bindings. To build without TLS disable defaults and enable
 
 ## Local checks
 
-Before publication, use the parent workspace and its local overrides.
-After dependencies are published, refresh the standalone lockfile with
-`cargo metadata --format-version 1` outside the parent workspace, review
-registry checksums and run `cargo test --locked`.
+Run `cargo test --locked` in a standalone checkout to test against the published
+dependencies. The parent workspace uses local overrides for coordinated changes.
 
 ## Usage
 

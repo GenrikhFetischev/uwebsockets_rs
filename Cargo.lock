@@ -159,6 +159,8 @@ dependencies = [
 [[package]]
 name = "libuwebsockets-sys"
 version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d344bcc1a3c3866d46a4b8df799f96fd3d5fb347c297ea43c3dad6ff0830366a"
 dependencies = [
  "bindgen",
  "cc",
