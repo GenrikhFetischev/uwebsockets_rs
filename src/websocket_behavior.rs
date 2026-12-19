@@ -571,6 +571,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn dropping_app_releases_all_http_and_websocket_route_captures() {
+        use crate::app::App;
+
+        for _ in 0..8 {
+            let drops = Arc::new(AtomicUsize::new(0));
+            let mut app = App::new(Default::default()).unwrap();
+            for index in 0..16 {
+                let http = DropTracker(drops.clone());
+                app.get(&format!("/http/{index}"), move |_, _| {
+                    let _keep_alive = &http;
+                });
+
+                let websocket = DropTracker(drops.clone());
+                let mut behavior = empty_behavior::<false, ()>();
+                behavior.message = Some(Box::new(move |_, _, _| {
+                    let _keep_alive = &websocket;
+                }));
+                app.ws(&format!("/ws/{index}"), behavior);
+            }
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+            drop(app);
+            assert_eq!(drops.load(Ordering::SeqCst), 32);
+        }
+    }
+
     fn assert_ping_pong_dispatch<const SSL: bool>() {
         let ping_calls = Arc::new(AtomicUsize::new(0));
         let pong_calls = Arc::new(AtomicUsize::new(0));
